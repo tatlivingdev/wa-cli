@@ -19,7 +19,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/nicetang/wa-cli.git"
+    "url": "https://github.com/tatlivingdev/wa-cli.git"
   },
   "dependencies": {
     "@whiskeysockets/baileys": "^6.7.16",

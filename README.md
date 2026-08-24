@@ -21,7 +21,7 @@ AI coding agents (Claude Code, Codex, etc.) can run shell commands but can't ope
 ## Quick Start
 
 ```bash
-git clone https://github.com/nicetang/wa-cli.git
+git clone https://github.com/tatlivingdev/wa-cli.git
 cd wa-cli
 ./install.sh    # installs deps + adds `wa` to PATH
 

@@ -5,7 +5,7 @@
 # One command to send WhatsApp messages from the terminal.
 # Designed for Claude Code, Codex, and any CLI-based AI tool.
 #
-# https://github.com/nicetang/wa-cli
+# https://github.com/tatlivingdev/wa-cli
 
 set -euo pipefail
 
