@@ -1,6 +1,6 @@
 # wa — WhatsApp CLI for Humans and AI Agents
 
-[中文文档](README.zh-CN.md)
+[简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 
 Send WhatsApp messages straight from your terminal. One command. No browser needed.
 

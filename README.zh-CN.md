@@ -1,6 +1,6 @@
 # wa — 给人和 AI 用的 WhatsApp 命令行工具
 
-[English](README.md)
+[English](README.md) | [繁體中文](README.zh-TW.md)
 
 在终端直接发 WhatsApp 消息。一条命令，不需要打开浏览器。
 
