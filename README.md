@@ -1,203 +1,202 @@
 # wa — WhatsApp CLI for Humans and AI Agents
 
-Send WhatsApp messages from your terminal. One command. No browser.
+[中文文档](README.zh-CN.md)
 
-Built for [Claude Code](https://claude.ai/claude-code), [Codex](https://openai.com/codex), and any CLI-based AI assistant — but works just as well for humans and shell scripts.
+Send WhatsApp messages straight from your terminal. One command. No browser needed.
 
 ```
-$ wa send 85298765432 "Meeting moved to 3pm tomorrow"
-✅ Sent to +85298765432
+$ wa send 14155551234 "Deploy is live. All tests green."
+✅ Sent to +14155551234
 ```
 
-## Why
+## The Problem
 
-AI coding agents (Claude Code, Codex, etc.) can run shell commands but can't open a browser. This tool gives them — and you — a simple CLI to send WhatsApp messages, search contacts, and check delivery status.
+AI coding agents like [Claude Code](https://claude.ai/claude-code) and [Codex](https://openai.com/codex) can run shell commands — but they can't open a browser or tap a phone screen. If your workflow lives in the terminal, there's no easy way to fire off a WhatsApp message without leaving it.
 
-- **One-time QR scan** — scan once, session persists across restarts
-- **Auto-start** — server launches automatically on first command
-- **AI-friendly** — `WA_JSON=1` outputs machine-readable JSON
-- **Zero config** — just `npm install` and scan
+**wa** fixes that. It's a tiny CLI that wraps WhatsApp Web into a single `wa send` command. Scan a QR code once, and it just works — for you, your scripts, and your AI tools.
+
+## Features
+
+- **One-time QR scan** — session persists across restarts, no re-auth needed
+- **Auto-start** — the background server spins up on first use
+- **AI-friendly** — `WA_JSON=1` outputs machine-readable JSON for programmatic use
+- **Zero config** — install, scan, send. Nothing to configure
+- **Localhost only** — server binds to `127.0.0.1`, never exposed to the network
+- **Works everywhere** — macOS and Linux, anywhere Node.js runs
 
 ## Quick Start
 
 ```bash
 git clone https://github.com/tatlivingdev/wa-cli.git
 cd wa-cli
-./install.sh    # installs deps + adds `wa` to PATH
+./install.sh        # installs deps + adds `wa` to your PATH
 
-wa qr           # opens QR code — scan with WhatsApp
-wa send 85298765432 "Hello from the terminal!"
+wa qr               # opens the QR code — scan it with your phone
+wa send 14155551234 "Hello from the terminal!"
 ```
 
-### Requirements
-
-- **Node.js** >= 18
-- **curl** (pre-installed on macOS/Linux)
-- A phone with WhatsApp
+**Requirements:** Node.js >= 18, curl (pre-installed on macOS/Linux), a phone with WhatsApp.
 
 ## Usage
 
-### Send a message
+### Sending messages
 
 ```bash
 wa send <phone> <message>
 ```
 
-Phone numbers use the country code without `+`:
+Phone numbers use the full country code, no `+` prefix:
 
 ```bash
-wa send 85298765432 "See you at 5"    # Hong Kong
-wa send 14155551234 "On my way"       # US
-wa send 447700900000 "Cheers"         # UK
+wa send 14155551234 "See you at 5"          # US
+wa send 447700900000 "Cheers"               # UK
+wa send 85298765432 "OK, on my way"         # Hong Kong
+wa send 8613800138000 "Meeting at 3pm"      # China
 ```
 
-### Send multiline / special characters
+### Multiline messages
+
+Pipe from stdin for multiline content or special characters:
 
 ```bash
-echo "Line 1
-Line 2
-Line 3" | wa send-stdin 85298765432
-```
+wa send-stdin 14155551234 <<'EOF'
+Hi! Here's the weekly update:
 
-Or with a heredoc:
-
-```bash
-wa send-stdin 85298765432 <<'EOF'
-Hi! Here's the summary:
-
-1. Project A — done
-2. Project B — in progress
+1. Backend migration — done
+2. API docs — in review
+3. Mobile build — shipping Monday
 
 Let me know if you have questions.
 EOF
 ```
 
-### Search contacts
+### Searching contacts
 
 ```bash
-wa search "John"
-# Found 2 contact(s):
-#   John Smith  |  +85291234567  |  85291234567@s.whatsapp.net
-#   Johnny Wu   |  +85298887777  |  85298887777@s.whatsapp.net
+wa search "Alice"
+# Found 1 contact(s):
+#   Alice Chen  |  +85291234567  |  85291234567@s.whatsapp.net
 ```
 
-### Other commands
+### All commands
 
-```bash
-wa status       # connection status
-wa contacts     # list all contacts
-wa start        # start server manually
-wa stop         # stop server
-wa qr           # show QR code for login
-wa help         # show help
-```
+| Command | Description |
+|---|---|
+| `wa send <phone> <msg>` | Send a text message |
+| `wa send-stdin <phone>` | Send a message from stdin |
+| `wa search <name>` | Search contacts by name or number |
+| `wa contacts` | List all cached contacts |
+| `wa status` | Show connection status |
+| `wa start` | Start the background server |
+| `wa stop` | Stop the background server |
+| `wa qr` | Show QR code for login |
+| `wa help` | Print usage help |
 
-## AI Agent Integration
+## Using with AI Agents
 
 ### Claude Code
 
 Claude Code can call `wa` directly via its Bash tool:
 
 ```
-User: "Send John a WhatsApp saying the deploy is done"
-Claude: wa search "John"          → finds +85291234567
-        wa send 85291234567 "Deploy is done, all green ✅"
+User:   "Send Alice a WhatsApp saying the deploy is done"
+
+Claude: $ wa search "Alice"
+        → Alice Chen  |  +85291234567
+
+        $ wa send 85291234567 "Deploy is done, all tests passing ✅"
+        → ✅ Sent to +85291234567
 ```
 
-### Codex / Other AI Agents
+### Codex / Other CLI Agents
 
-Any agent that can execute shell commands can use `wa`:
+Any agent that can execute shell commands works with `wa`. Use JSON mode for structured output:
 
 ```bash
-# JSON output mode for programmatic parsing
 WA_JSON=1 wa status
 # {"status":"connected","hasQr":false,"qrImagePath":null,"contactsCount":142}
 
 WA_JSON=1 wa search "Alice"
-# {"results":[{"id":"852...@s.whatsapp.net","name":"Alice","phone":"852..."}],"count":1}
+# {"results":[{"id":"85291234567@s.whatsapp.net","name":"Alice Chen","phone":"85291234567"}],"count":1}
 ```
 
 ### HTTP API
 
-The bridge also exposes a local HTTP API on port 8738:
+The bridge also exposes a local HTTP API for direct integration:
 
 ```bash
-# Send message
+# Send a message
 curl -X POST http://127.0.0.1:8738/send \
   -H 'Content-Type: application/json' \
-  -d '{"phone":"85298765432","message":"Hello!"}'
+  -d '{"phone":"14155551234","message":"Hello from curl!"}'
 
 # Search contacts
-curl http://127.0.0.1:8738/contacts/search?q=john
+curl 'http://127.0.0.1:8738/contacts/search?q=alice'
 
-# Check status
+# Check connection
 curl http://127.0.0.1:8738/status
 ```
 
 | Endpoint | Method | Description |
 |---|---|---|
 | `/status` | GET | Connection status |
-| `/qr` | GET | QR code image (PNG) |
-| `/send` | POST | Send message `{phone, message}` |
-| `/contacts/search?q=` | GET | Search contacts |
-| `/contacts` | GET | List all contacts |
+| `/qr` | GET | QR code as PNG image |
+| `/send` | POST | Send a message — body: `{ phone, message }` |
+| `/contacts/search?q=` | GET | Search contacts by name |
+| `/contacts` | GET | List all cached contacts |
 
 ## Configuration
 
-All settings are optional environment variables:
+Everything works out of the box. These environment variables are available if you need them:
 
 | Variable | Default | Description |
 |---|---|---|
-| `WA_PORT` | `8738` | HTTP server port |
-| `WA_HOST` | `127.0.0.1` | Server bind address |
-| `WA_JSON` | `0` | Set to `1` for JSON output in CLI |
-| `WA_DATA_DIR` | (install dir) | Where to store auth & cache |
-| `WA_LOG_LEVEL` | `silent` | Pino log level (`debug`, `info`, etc.) |
+| `WA_PORT` | `8738` | Server port |
+| `WA_HOST` | `127.0.0.1` | Bind address |
+| `WA_JSON` | `0` | Set `1` for JSON output in CLI |
+| `WA_DATA_DIR` | install dir | Storage location for auth & contacts cache |
+| `WA_LOG_LEVEL` | `silent` | Log verbosity (`debug`, `info`, `warn`, `error`) |
 
-## How It Works
+## Architecture
 
 ```
-┌──────────┐     ┌──────────────┐     ┌──────────────────┐
-│  wa CLI  │────▶│  HTTP Server │────▶│  Baileys (WS)    │
-│  (bash)  │     │  :8738       │     │  WhatsApp Web    │
-└──────────┘     └──────────────┘     └──────────────────┘
-                                             │
-                                             ▼
-                                      ┌──────────────┐
-                                      │  WhatsApp    │
-                                      │  (your phone)│
-                                      └──────────────┘
+┌──────────┐      ┌───────────────┐      ┌────────────────────┐
+│  wa CLI  │─────▶│  HTTP Server  │─────▶│  Baileys           │
+│  (bash)  │ HTTP │  :8738        │  WS  │  (WhatsApp Web)    │
+└──────────┘      └───────────────┘      └────────────────────┘
+                                                  │
+                                                  ▼
+                                          ┌──────────────┐
+                                          │  WhatsApp    │
+                                          │  (your phone)│
+                                          └──────────────┘
 ```
 
-1. **`server.js`** connects to WhatsApp Web via [Baileys](https://github.com/WhiskeySockets/Baileys) (pure WebSocket, no browser needed)
-2. On first run, a QR code is generated — scan it with your phone
-3. Session credentials are saved to `auth_info/` and reused automatically
-4. The **`wa`** bash script talks to the server over HTTP and handles auto-start
+1. **`server.js`** connects to WhatsApp Web via [Baileys](https://github.com/WhiskeySockets/Baileys) — a pure WebSocket implementation, no headless browser required
+2. On first run, a QR code is generated — scan it with WhatsApp on your phone
+3. Session credentials persist in `auth_info/` and are reused automatically
+4. The **`wa`** CLI script communicates with the server over localhost HTTP
 
-## Auto-Start (macOS)
+## Auto-Start on Boot (macOS)
 
 To keep the server running across reboots:
 
 ```bash
-# Create launchd plist
 cat > ~/Library/LaunchAgents/com.wa-cli.plist << EOF
 <?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>Label</key>
-    <string>com.wa-cli</string>
+    <key>Label</key><string>com.wa-cli</string>
     <key>ProgramArguments</key>
     <array>
         <string>$(which node)</string>
         <string>$(pwd)/server.js</string>
     </array>
-    <key>WorkingDirectory</key>
-    <string>$(pwd)</string>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
+    <key>WorkingDirectory</key><string>$(pwd)</string>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
 </dict>
 </plist>
 EOF
@@ -207,21 +206,20 @@ launchctl load ~/Library/LaunchAgents/com.wa-cli.plist
 
 ## Troubleshooting
 
-**QR code expired?** — Run `wa qr` again. A new code is generated automatically.
-
-**"WhatsApp not connected"** — Run `wa status`. If disconnected, try `wa stop && wa start`.
-
-**Logged out on phone?** — Delete `auth_info/` and run `wa qr` to re-scan.
-
-**Port conflict?** — Change it: `WA_PORT=9999 wa start`
+| Problem | Solution |
+|---|---|
+| QR code expired | Run `wa qr` — a new code is generated automatically |
+| "WhatsApp not connected" | Run `wa stop && wa start`, then `wa qr` if needed |
+| Logged out on phone | Delete `auth_info/` directory, then `wa qr` to re-scan |
+| Port already in use | Use a different port: `WA_PORT=9999 wa start` |
 
 ## Security
 
-- The server binds to `127.0.0.1` only — not accessible from the network
-- Auth credentials are stored locally in `auth_info/`
-- No data is sent to any third-party server (it's a direct WhatsApp Web connection)
-- Add `auth_info/` to `.gitignore` (already done) — never commit your session
+- Server binds to **localhost only** — never exposed to the network
+- Credentials are stored locally in `auth_info/` (git-ignored by default)
+- No data is sent to any third-party server — it's a direct connection to WhatsApp
+- Never commit `auth_info/` to version control
 
 ## License
 
-MIT
+[MIT](LICENSE)
