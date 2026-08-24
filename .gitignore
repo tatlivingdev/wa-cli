@@ -1,0 +1,7 @@
+node_modules/
+auth_info/
+qr-code.png
+contacts-cache.json
+server.log
+.server.pid
+.DS_Store

@@ -1,0 +1,377 @@
+#!/usr/bin/env bash
+#
+# wa — WhatsApp CLI for humans and AI agents
+#
+# One command to send WhatsApp messages from the terminal.
+# Designed for Claude Code, Codex, and any CLI-based AI tool.
+#
+# https://github.com/nicetang/wa-cli
+
+set -euo pipefail
+
+# ── Resolve install directory (follows symlinks) ────────
+
+_resolve() {
+  local f="$1"
+  while [[ -L "$f" ]]; do
+    local d
+    d=$(dirname "$f")
+    f=$(readlink "$f")
+    [[ "$f" != /* ]] && f="$d/$f"
+  done
+  echo "$f"
+}
+
+WA_DIR="$(cd "$(dirname "$(_resolve "$0")")" && pwd)"
+WA_PORT="${WA_PORT:-8738}"
+WA_URL="http://127.0.0.1:${WA_PORT}"
+PID_FILE="${WA_DIR}/.server.pid"
+JSON_MODE="${WA_JSON:-0}"
+
+# ── Helpers ──────────────────────────────────────────────
+
+_is_running() {
+  if [[ -f "$PID_FILE" ]]; then
+    local pid
+    pid=$(<"$PID_FILE")
+    if kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+    rm -f "$PID_FILE"
+  fi
+  if lsof -i ":${WA_PORT}" -sTCP:LISTEN &>/dev/null 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+_ensure_running() {
+  if ! _is_running; then
+    echo "⏳ Starting WhatsApp bridge server..." >&2
+    _start_server
+    local attempts=0
+    while ! curl -sf "${WA_URL}/status" &>/dev/null; do
+      sleep 1
+      attempts=$((attempts + 1))
+      if [[ $attempts -ge 15 ]]; then
+        echo "❌ Server failed to start." >&2
+        echo "   Try manually: cd ${WA_DIR} && node server.js" >&2
+        exit 1
+      fi
+    done
+  fi
+}
+
+_start_server() {
+  cd "$WA_DIR"
+  WA_PORT="$WA_PORT" nohup node server.js > "${WA_DIR}/server.log" 2>&1 &
+  echo $! > "$PID_FILE"
+  echo "✅ Server started (PID: $!)" >&2
+}
+
+_api_get() {
+  curl -sf "${WA_URL}$1" 2>/dev/null
+}
+
+_api_post() {
+  curl -sf -X POST "${WA_URL}$1" \
+    -H 'Content-Type: application/json' \
+    -d "$2" 2>/dev/null
+}
+
+# Safely extract a JSON field using node (no python dependency)
+_json_field() {
+  node -e "
+    let d='';
+    process.stdin.on('data',c=>d+=c);
+    process.stdin.on('end',()=>{
+      try{const o=JSON.parse(d);const v=$1;process.stdout.write(String(v??''))}
+      catch{process.exit(1)}
+    });
+  "
+}
+
+# ── Commands ─────────────────────────────────────────────
+
+cmd_status() {
+  _ensure_running
+  local resp
+  resp=$(_api_get /status) || { echo "❌ Cannot reach server" >&2; exit 1; }
+
+  local status contacts
+  status=$(echo "$resp" | _json_field "o.status")
+  contacts=$(echo "$resp" | _json_field "o.contactsCount")
+
+  if [[ "$JSON_MODE" == "1" ]]; then
+    echo "$resp"
+    return
+  fi
+
+  case "$status" in
+    connected)    echo "✅ WhatsApp connected (${contacts} contacts cached)" ;;
+    qr_pending)   echo "📱 Waiting for QR code scan — run: wa qr" ;;
+    disconnected) echo "❌ Disconnected" ;;
+    *)            echo "Status: $status" ;;
+  esac
+}
+
+cmd_send() {
+  local phone="${1:-}"
+  shift || true
+  local message="${*:-}"
+
+  if [[ -z "$phone" || -z "$message" ]]; then
+    echo "Usage: wa send <phone> \"<message>\"" >&2
+    echo "       echo \"msg\" | wa send-stdin <phone>" >&2
+    exit 1
+  fi
+
+  _ensure_running
+
+  # Build JSON payload safely via node (handles all special chars)
+  local payload
+  payload=$(node -e "
+    process.stdout.write(JSON.stringify({
+      phone: process.argv[1],
+      message: process.argv.slice(2).join(' ')
+    }));
+  " "$phone" "$message")
+
+  local resp
+  resp=$(_api_post /send "$payload")
+
+  if [[ -z "$resp" ]]; then
+    echo "❌ Failed to send. Is WhatsApp connected? Run: wa status" >&2
+    exit 1
+  fi
+
+  local ok
+  ok=$(echo "$resp" | _json_field "o.ok")
+
+  if [[ "$JSON_MODE" == "1" ]]; then
+    echo "$resp"
+  elif [[ "$ok" == "true" ]]; then
+    echo "✅ Sent to +${phone}"
+  else
+    echo "❌ Send failed: $resp" >&2
+    exit 1
+  fi
+}
+
+cmd_send_stdin() {
+  local phone="${1:-}"
+  if [[ -z "$phone" ]]; then
+    echo "Usage: echo \"message\" | wa send-stdin <phone>" >&2
+    exit 1
+  fi
+
+  local message
+  message=$(cat)
+
+  _ensure_running
+
+  local payload
+  payload=$(node -e "
+    let d='';
+    process.stdin.on('data',c=>d+=c);
+    process.stdin.on('end',()=>{
+      process.stdout.write(JSON.stringify({phone:process.argv[1],message:d}));
+    });
+  " "$phone" <<< "$message")
+
+  local resp
+  resp=$(_api_post /send "$payload")
+
+  if [[ -z "$resp" ]]; then
+    echo "❌ Failed to send. Run: wa status" >&2
+    exit 1
+  fi
+
+  local ok
+  ok=$(echo "$resp" | _json_field "o.ok")
+
+  if [[ "$JSON_MODE" == "1" ]]; then
+    echo "$resp"
+  elif [[ "$ok" == "true" ]]; then
+    echo "✅ Sent to +${phone}"
+  else
+    echo "❌ Send failed: $resp" >&2
+    exit 1
+  fi
+}
+
+cmd_search() {
+  local query="${*:-}"
+  if [[ -z "$query" ]]; then
+    echo "Usage: wa search <name>" >&2
+    exit 1
+  fi
+
+  _ensure_running
+
+  local encoded
+  encoded=$(node -e "process.stdout.write(encodeURIComponent(process.argv[1]))" "$query")
+  local resp
+  resp=$(_api_get "/contacts/search?q=${encoded}")
+
+  if [[ -z "$resp" ]]; then
+    echo "No results or server error" >&2
+    exit 1
+  fi
+
+  if [[ "$JSON_MODE" == "1" ]]; then
+    echo "$resp"
+    return
+  fi
+
+  node -e "
+    const data = JSON.parse(process.argv[1]);
+    const r = data.results || [];
+    if (!r.length) { console.log('No contacts found for: ${query}'); process.exit(0); }
+    console.log('Found ' + r.length + ' contact(s):');
+    r.forEach(c => {
+      const name = c.name || c.notify || '(no name)';
+      console.log('  ' + name + '  |  +' + c.phone + '  |  ' + c.id);
+    });
+  " "$resp"
+}
+
+cmd_contacts() {
+  _ensure_running
+  local resp
+  resp=$(_api_get /contacts)
+
+  if [[ "$JSON_MODE" == "1" ]]; then
+    echo "$resp"
+    return
+  fi
+
+  node -e "
+    const data = JSON.parse(process.argv[1]);
+    const contacts = (data.contacts || [])
+      .filter(c => c.name || c.notify)
+      .sort((a,b) => (a.name||'').localeCompare(b.name||''));
+    console.log('Total: ' + contacts.length + ' contacts');
+    contacts.forEach(c => {
+      const name = c.name || c.notify;
+      console.log('  ' + name + '  |  +' + c.phone);
+    });
+  " "$resp"
+}
+
+cmd_qr() {
+  _ensure_running
+  local resp
+  resp=$(_api_get /status)
+  local status
+  status=$(echo "$resp" | _json_field "o.status")
+
+  if [[ "$status" == "connected" ]]; then
+    echo "✅ Already connected, no QR needed."
+    return
+  fi
+
+  local qr_path
+  qr_path=$(echo "$resp" | _json_field "o.qrImagePath")
+
+  if [[ -n "$qr_path" && -f "$qr_path" ]]; then
+    echo "📱 QR code: $qr_path"
+    echo "   Scan with: WhatsApp → Settings → Linked Devices → Link a Device"
+    # macOS: auto-open image
+    if command -v open &>/dev/null; then
+      open "$qr_path" 2>/dev/null || true
+    # Linux: try xdg-open
+    elif command -v xdg-open &>/dev/null; then
+      xdg-open "$qr_path" 2>/dev/null || true
+    fi
+  else
+    echo "⏳ QR code not generated yet. Wait a moment and retry."
+  fi
+}
+
+cmd_start() {
+  if _is_running; then
+    echo "✅ Server already running"
+    cmd_status
+  else
+    _start_server
+    sleep 3
+    cmd_status
+  fi
+}
+
+cmd_stop() {
+  if [[ -f "$PID_FILE" ]]; then
+    local pid
+    pid=$(<"$PID_FILE")
+    if kill -0 "$pid" 2>/dev/null; then
+      kill "$pid"
+      echo "🛑 Server stopped (PID: $pid)"
+    fi
+    rm -f "$PID_FILE"
+  else
+    local pid
+    pid=$(lsof -ti ":${WA_PORT}" -sTCP:LISTEN 2>/dev/null || true)
+    if [[ -n "$pid" ]]; then
+      kill "$pid"
+      echo "🛑 Server stopped (PID: $pid)"
+    else
+      echo "Server not running."
+    fi
+  fi
+}
+
+cmd_help() {
+  cat <<'HELP'
+wa — WhatsApp CLI for humans and AI agents
+
+COMMANDS
+  wa send <phone> <message>     Send a WhatsApp message
+  wa send-stdin <phone>         Send message from stdin (multiline / special chars)
+  wa search <name>              Search contacts by name or number
+  wa contacts                   List all cached contacts
+  wa status                     Show connection status
+  wa start                      Start the bridge server (background daemon)
+  wa stop                       Stop the bridge server
+  wa qr                         Open QR code for WhatsApp login
+  wa help                       Show this help
+
+EXAMPLES
+  wa send 85298765432 "Hey, are you free tomorrow?"
+  echo "Line 1\nLine 2" | wa send-stdin 85298765432
+  wa search "John"
+  WA_JSON=1 wa contacts        # raw JSON output for scripts
+
+ENVIRONMENT VARIABLES
+  WA_PORT    Server port (default: 8738)
+  WA_JSON=1  Machine-readable JSON output
+
+NOTES
+  - Phone numbers use country code, no + prefix (e.g. 85298765432)
+  - Server auto-starts on first command if not already running
+  - Session persists in auth_info/ — scan QR once, stays logged in
+  - Requires: Node.js >= 18, curl
+HELP
+}
+
+# ── Main ─────────────────────────────────────────────────
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  send)       cmd_send "$@" ;;
+  send-stdin) cmd_send_stdin "${1:-}" ;;
+  search)     cmd_search "$@" ;;
+  contacts)   cmd_contacts ;;
+  status)     cmd_status ;;
+  qr)         cmd_qr ;;
+  start)      cmd_start ;;
+  stop)       cmd_stop ;;
+  help|--help|-h) cmd_help ;;
+  *)
+    echo "Unknown command: $cmd" >&2
+    echo "Run 'wa help' for usage." >&2
+    exit 1
+    ;;
+esac
