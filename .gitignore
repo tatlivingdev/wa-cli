@@ -8,3 +8,8 @@ server.log
 
 .auth_backup_*/
 messages-cache.json
+
+wa.db
+wa.db-shm
+wa.db-wal
+*.migrated

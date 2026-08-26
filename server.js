@@ -1,5 +1,5 @@
 import { createServer } from 'http';
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
+import { readFileSync, existsSync, mkdirSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -14,6 +14,7 @@ import {
 } from '@whiskeysockets/baileys';
 import QRCode from 'qrcode';
 import pino from 'pino';
+import * as store from './store.mjs';
 
 // ── Configuration (all overridable via env vars) ────────
 
@@ -21,11 +22,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = process.env.WA_DATA_DIR || __dirname;
 const AUTH_DIR = join(DATA_DIR, 'auth_info');
 const QR_IMAGE_PATH = join(DATA_DIR, 'qr-code.png');
-const CONTACTS_CACHE_PATH = join(DATA_DIR, 'contacts-cache.json');
-const MESSAGES_CACHE_PATH = join(DATA_DIR, 'messages-cache.json');
-// Keep the store bounded — plenty for "what did I miss?" without bloating disk
 const STALE_SESSION_AFTER = 3; // reconnects with no QR before we call it dead
-const MAX_MSGS_PER_CHAT = parseInt(process.env.WA_MAX_MSGS || '2000', 10);
 const PORT = parseInt(process.env.WA_PORT || '8738', 10);
 const HOST = process.env.WA_HOST || '127.0.0.1';
 
@@ -40,8 +37,7 @@ let qrRaw = null;            // raw QR payload string
 let qrTerminal = null;       // full-size UTF-8 block QR for terminal
 let qrTerminalSmall = null;  // half-block (compact) QR for terminal
 let qrVersion = 0;           // bumps every time WhatsApp issues a new QR
-let contactsCache = {};
-let messagesCache = {}; // jid -> [{ id, fromMe, ts, sender, text, type }]
+// Contacts and messages live in wa.db (see store.mjs).
 // Bumped on every stored message so clients can poll a few bytes instead of
 // refetching the whole chat list to find out nothing changed.
 let revision = 0;
@@ -51,56 +47,12 @@ let reconnectDelay = 3000; // grows on repeated failures so we stop hammering
 // ever offering a QR — count those so we can tell the user to re-link.
 let failedResumes = 0;
 
-// Load caches from disk
-if (existsSync(CONTACTS_CACHE_PATH)) {
-  try {
-    contactsCache = JSON.parse(readFileSync(CONTACTS_CACHE_PATH, 'utf-8'));
-  } catch {}
-}
-if (existsSync(MESSAGES_CACHE_PATH)) {
-  try {
-    messagesCache = JSON.parse(readFileSync(MESSAGES_CACHE_PATH, 'utf-8'));
-  } catch {}
-}
-
-function saveContactsCache() {
-  try {
-    writeFileSync(CONTACTS_CACHE_PATH, JSON.stringify(contactsCache, null, 2));
-  } catch {}
-}
-
-// Writes are debounced — history sync fires thousands of messages at once
-let saveMsgsTimer = null;
-function saveMessagesCache() {
-  if (saveMsgsTimer) return;
-  saveMsgsTimer = setTimeout(() => {
-    saveMsgsTimer = null;
-    try {
-      writeFileSync(MESSAGES_CACHE_PATH, JSON.stringify(messagesCache));
-    } catch {}
-  }, 2000);
-  saveMsgsTimer.unref?.();
-}
+store.open(DATA_DIR);
 
 // ── Contact + message helpers ───────────────────────────
 
-function upsertContact(jid, { name, notify } = {}) {
-  if (!jid) return;
-  const id = jid.includes('@') ? jid : `${jid}@s.whatsapp.net`;
-  const prev = contactsCache[id] || {};
-  contactsCache[id] = {
-    id,
-    name: name || prev.name || '',
-    notify: notify || prev.notify || '',
-    phone: id.replace('@s.whatsapp.net', '').replace('@g.us', ''),
-    isGroup: id.endsWith('@g.us'),
-  };
-}
-
-function displayName(jid) {
-  const c = contactsCache[jid];
-  return (c && (c.name || c.notify)) || jid?.split('@')[0] || 'unknown';
-}
+const upsertContact = store.upsertContact;
+const displayName = store.displayName;
 
 // Pull readable text out of any message shape we care about
 function messageText(msg) {
@@ -154,44 +106,20 @@ function storeMessage(msg) {
     type,
   };
 
-  const list = (messagesCache[jid] ||= []);
-  if (list.some((m) => m.id === entry.id)) return false;
+  if (!store.insertMessage({ ...entry, jid })) return false;
   revision++;
-  list.push(entry);
-  list.sort((a, b) => a.ts - b.ts);
-  if (list.length > MAX_MSGS_PER_CHAT) {
-    messagesCache[jid] = list.slice(-MAX_MSGS_PER_CHAT);
-  }
 
   // Every inbound message teaches us a name — this is how the contact list
   // fills up even when WhatsApp never pushes the address book
   if (!msg.key.fromMe && msg.pushName) {
     upsertContact(isJidGroup(jid) ? entry.sender : jid, { notify: msg.pushName });
   }
-  if (!contactsCache[jid]) upsertContact(jid);
+  upsertContact(jid);
 
   return true;
 }
 
-// Chat summaries, newest activity first
-function chatSummaries() {
-  return Object.entries(messagesCache)
-    .map(([jid, list]) => {
-      const last = list[list.length - 1];
-      return {
-        jid,
-        name: displayName(jid),
-        phone: jid.replace('@s.whatsapp.net', '').replace('@g.us', ''),
-        isGroup: jid.endsWith('@g.us'),
-        count: list.length,
-        lastTs: last?.ts || 0,
-        lastFromMe: !!last?.fromMe,
-        lastText: (last?.text || '').slice(0, 120),
-      };
-    })
-    .sort((a, b) => b.lastTs - a.lastTs);
-}
-
+const chatSummaries = store.chatSummaries;
 
 // WhatsApp no longer ships the phone's address book to linked devices, so group
 // subjects have to be fetched explicitly — that names every group chat.
@@ -200,12 +128,13 @@ async function syncGroupNames() {
   let named = 0;
   try {
     const groups = await sock.groupFetchAllParticipating();
-    for (const [jid, meta] of Object.entries(groups || {})) {
-      if (!meta?.subject) continue;
-      upsertContact(jid, { name: meta.subject });
-      named++;
-    }
-    if (named) saveContactsCache();
+    store.transaction(() => {
+      for (const [jid, meta] of Object.entries(groups || {})) {
+        if (!meta?.subject) continue;
+        upsertContact(jid, { name: meta.subject });
+        named++;
+      }
+    });
     console.log(`👥 group names: ${named} groups named`);
   } catch (e) {
     console.log(`👥 group names failed: ${e.message}`);
@@ -213,16 +142,14 @@ async function syncGroupNames() {
   return named;
 }
 
-
 // The initial history sync stops at whatever WhatsApp felt like sending. Older
 // messages have to be requested per chat, anchored on the oldest one we hold;
 // they come back through the same 'messaging-history.set' event.
 async function fetchOlderMessages(jid, count) {
   if (!sock) throw new Error('WhatsApp not connected');
-  const list = messagesCache[jid];
-  if (!list?.length) throw new Error('No cached messages for this chat to anchor on');
-  const oldest = list[0];
-  const before = list.length;
+  const oldest = store.oldestMessage(jid);
+  if (!oldest?.id) throw new Error('No stored messages for this chat to anchor on');
+  const before = store.messagesInChat(jid);
   await sock.fetchMessageHistory(
     count,
     { remoteJid: jid, fromMe: !!oldest.fromMe, id: oldest.id },
@@ -346,29 +273,31 @@ async function startWhatsApp() {
         (isLatest ? ' (final batch)' : '')
     );
 
-    for (const c of contacts || []) {
-      if (!c.id) continue;
-      upsertContact(c.id, {
-        name: c.name || c.verifiedName || '',
-        notify: c.notify || '',
-      });
-    }
-    // Chats carry display names for contacts and groups that have none
-    for (const ch of chats || []) {
-      if (!ch.id) continue;
-      upsertContact(ch.id, { name: ch.name || '' });
-    }
+    // A sync batch lands 5,000 messages at once; one transaction turns that
+    // from 5,000 disk commits into one.
     let stored = 0;
-    for (const m of messages || []) {
-      if (storeMessage(m)) stored++;
-    }
+    store.transaction(() => {
+      for (const c of contacts || []) {
+        if (!c.id) continue;
+        upsertContact(c.id, {
+          name: c.name || c.verifiedName || '',
+          notify: c.notify || '',
+        });
+      }
+      // Chats carry display names for contacts and groups that have none
+      for (const ch of chats || []) {
+        if (!ch.id) continue;
+        upsertContact(ch.id, { name: ch.name || '' });
+      }
+      for (const m of messages || []) {
+        if (storeMessage(m)) stored++;
+      }
+    });
 
-    saveContactsCache();
-    if (stored) saveMessagesCache();
     if (isLatest) historySyncDone = true;
     console.log(
-      `   → ${Object.keys(contactsCache).length} contacts, ` +
-        `${Object.keys(messagesCache).length} chats, +${stored} messages stored`
+      `   → ${store.contactCount()} contacts, ` +
+        `${store.chatCount()} chats, +${stored} messages stored`
     );
   });
 
@@ -379,8 +308,6 @@ async function startWhatsApp() {
       if (storeMessage(m)) stored++;
     }
     if (stored) {
-      saveMessagesCache();
-      saveContactsCache();
       if (type === 'notify') {
         const m = messages[messages.length - 1];
         const jid = m?.key?.remoteJid;
@@ -399,9 +326,8 @@ async function startWhatsApp() {
         notify: c.notify || '',
       });
     }
-    saveContactsCache();
     console.log(
-      `📇 Contacts updated: ${Object.keys(contactsCache).length} total`
+      `📇 Contacts updated: ${store.contactCount()} total`
     );
   });
 
@@ -410,14 +336,12 @@ async function startWhatsApp() {
       if (!c.id) continue;
       upsertContact(c.id, { name: c.name, notify: c.notify });
     }
-    saveContactsCache();
   });
 
   sock.ev.on('chats.upsert', (chats) => {
     for (const ch of chats || []) {
       if (ch.id) upsertContact(ch.id, { name: ch.name || '' });
     }
-    saveContactsCache();
   });
 }
 
@@ -459,7 +383,7 @@ const server = createServer(async (req, res) => {
       return json(res, 200, {
         v: revision,
         status: connectionState,
-        chats: Object.keys(messagesCache).length,
+        chats: store.chatCount(),
       });
     }
 
@@ -470,9 +394,9 @@ const server = createServer(async (req, res) => {
         hasQr: !!qrDataUrl,
         qrVersion,
         qrImagePath: connectionState === 'qr_pending' ? QR_IMAGE_PATH : null,
-        contactsCount: Object.keys(contactsCache).length,
-        chatsCount: Object.keys(messagesCache).length,
-        messagesCount: Object.values(messagesCache).reduce((n, l) => n + l.length, 0),
+        contactsCount: store.contactCount(),
+        chatsCount: store.chatCount(),
+        messagesCount: store.messageCount(),
         historySynced: historySyncDone,
         staleSession: failedResumes >= STALE_SESSION_AFTER,
       });
@@ -536,18 +460,13 @@ const server = createServer(async (req, res) => {
       if (!query) {
         return json(res, 400, { error: 'Missing query parameter ?q=' });
       }
-      const results = Object.values(contactsCache).filter(
-        (c) =>
-          c.name.toLowerCase().includes(query) ||
-          c.notify.toLowerCase().includes(query) ||
-          c.phone.includes(query)
-      );
+      const results = store.searchContacts(query);
       return json(res, 200, { results, count: results.length });
     }
 
     // GET /contacts
     if (req.method === 'GET' && url.pathname === '/contacts') {
-      const all = Object.values(contactsCache);
+      const all = store.allContacts();
       return json(res, 200, { contacts: all, count: all.length });
     }
 
@@ -581,22 +500,29 @@ const server = createServer(async (req, res) => {
       }
 
       if (jid) {
-        const list = messagesCache[jid] || [];
         return json(res, 200, {
           jid,
           name: displayName(jid),
-          messages: list.slice(-limit),
-          count: list.length,
+          messages: store.messagesFor(jid, limit),
+          count: store.messagesInChat(jid),
         });
       }
 
       // No target — newest messages across every chat
-      const all = [];
-      for (const [j, list] of Object.entries(messagesCache)) {
-        for (const m of list) all.push({ ...m, jid: j, chat: displayName(j) });
-      }
-      all.sort((a, b) => b.ts - a.ts);
-      return json(res, 200, { messages: all.slice(0, limit).reverse(), count: all.length });
+      return json(res, 200, {
+        messages: store.recentAcrossChats(limit),
+        count: store.messageCount(),
+      });
+    }
+
+    // GET /search?q= — find a phrase anywhere in the archive
+    if (req.method === 'GET' && url.pathname === '/search') {
+      const term = url.searchParams.get('q') || '';
+      if (!term) return json(res, 400, { error: 'Missing query parameter ?q=' });
+      const limit = Math.min(parseInt(url.searchParams.get('limit') || '50', 10), 500);
+      const jid = url.searchParams.get('jid') || null;
+      const results = store.searchMessages(term, limit, jid);
+      return json(res, 200, { results, count: results.length });
     }
 
     // POST /resync — pull contacts from WhatsApp app-state sync
@@ -607,7 +533,7 @@ const server = createServer(async (req, res) => {
           status: connectionState,
         });
       }
-      const before = Object.keys(contactsCache).length;
+      const before = store.contactCount();
       const collections = [
         'critical_block',
         'critical_unblock_low',
@@ -624,7 +550,7 @@ const server = createServer(async (req, res) => {
         }
       }
       const groupsNamed = await syncGroupNames();
-      const after = Object.keys(contactsCache).length;
+      const after = store.contactCount();
       console.log(`🔄 resync: ${before} → ${after} contacts`);
       return json(res, 200, { ok: true, before, after, groupsNamed, errors });
     }
@@ -659,19 +585,18 @@ const server = createServer(async (req, res) => {
       const deadline = Date.now() + 20000;
       while (Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 500));
-        if ((messagesCache[jid] || []).length > anchor.before) break;
+        if (store.messagesInChat(jid) > anchor.before) break;
       }
-      const list = messagesCache[jid] || [];
       return json(res, 200, {
         ok: true,
         jid,
         name: displayName(jid),
         requested: count,
         before: anchor.before,
-        after: list.length,
-        added: list.length - anchor.before,
+        after: store.messagesInChat(jid),
+        added: store.messagesInChat(jid) - anchor.before,
         oldestBefore: anchor.oldestTs,
-        oldestAfter: list[0]?.ts || anchor.oldestTs,
+        oldestAfter: store.oldestMessage(jid)?.ts || anchor.oldestTs,
       });
     }
 
@@ -688,6 +613,7 @@ const server = createServer(async (req, res) => {
         'GET  /chats': 'Recent conversations — ?limit= &q=',
         'GET  /messages': 'Recent messages — ?jid=|?phone=|?q= &limit=',
         'POST /history': 'Pull older messages — body: { jid|phone|q, count }',
+        'GET  /search': 'Search every stored message — ?q= &limit= &jid=',
         'POST /resync': 'Re-pull contacts from WhatsApp app state',
       },
     });

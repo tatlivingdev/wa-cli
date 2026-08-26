@@ -2,39 +2,33 @@
 //
 // import.mjs — merge WhatsApp history from a phone backup into the wa cache.
 //
-//   node import.mjs <file> [--dry-run]
+//   node import.mjs <file>
 //
 // Accepts any of:
-//   • msgstore.db          decrypted Android database (SQLite)
-//   • ChatStorage.sqlite   iPhone backup database (SQLite)
-//   • *.txt                a chat exported from WhatsApp ("Export chat")
+//   • msgstore.db            decrypted Android database (SQLite)
+//   • ChatStorage.sqlite     iPhone backup database (SQLite)
+//   • *.txt                  a chat exported from WhatsApp ("Export chat")
+//   • messages-cache.json    an older wa install's JSON cache
 //
-// Existing messages are matched by id and never duplicated; the per-chat cap
-// still applies, so raise WA_MAX_MSGS before importing a deep archive.
+// Existing messages are matched by (chat, id) and never duplicated, so the same
+// backup can be imported twice without harm.
 
-import { readFileSync, writeFileSync, existsSync } from 'fs';
+import { readFileSync, existsSync } from 'fs';
+import * as store from './store.mjs';
 import { join, dirname, basename } from 'path';
 import { fileURLToPath } from 'url';
 import { DatabaseSync } from 'node:sqlite';
 
 const DIR = process.env.WA_DATA_DIR || dirname(fileURLToPath(import.meta.url));
-const MSGS_PATH = join(DIR, 'messages-cache.json');
-const CONTACTS_PATH = join(DIR, 'contacts-cache.json');
-const MAX = parseInt(process.env.WA_MAX_MSGS || '2000', 10);
 
-const [file, ...flags] = process.argv.slice(2);
-const dryRun = flags.includes('--dry-run');
+const [file] = process.argv.slice(2);
 
 if (!file || !existsSync(file)) {
-  console.error('Usage: node import.mjs <msgstore.db|ChatStorage.sqlite|export.txt> [--dry-run]');
+  console.error('Usage: node import.mjs <msgstore.db|ChatStorage.sqlite|export.txt>');
   process.exit(1);
 }
 
-const load = (p, fallback) => {
-  try { return JSON.parse(readFileSync(p, 'utf8')); } catch { return fallback; }
-};
-const messages = load(MSGS_PATH, {});
-const contacts = load(CONTACTS_PATH, {});
+store.open(DIR);
 
 // ── Format detection ────────────────────────────────────
 
@@ -45,6 +39,7 @@ function tableNames(db) {
 
 function detect(path) {
   if (path.toLowerCase().endsWith('.txt')) return 'txt';
+  if (/messages-cache\.json/.test(path)) return 'wa-json';
   let db;
   try {
     db = new DatabaseSync(path, { readOnly: true });
@@ -60,6 +55,23 @@ function detect(path) {
 }
 
 // ── Extractors — each yields { jid, id, fromMe, ts, sender, name, text } ──
+
+// An older wa install's JSON cache, so a backup of one can be folded back in.
+function fromWaJson(path) {
+  const cache = JSON.parse(readFileSync(path, 'utf8'));
+  const out = [];
+  for (const [jid, list] of Object.entries(cache)) {
+    for (const m of list) out.push({ ...m, jid });
+  }
+  // Its sibling holds the names, which are worth keeping too.
+  const names = path.replace('messages-cache.json', 'contacts-cache.json');
+  if (existsSync(names)) {
+    for (const c of Object.values(JSON.parse(readFileSync(names, 'utf8')))) {
+      if (c?.id && (c.name || c.notify)) store.upsertContact(c.id, { name: c.name, notify: c.notify });
+    }
+  }
+  return out;
+}
 
 function fromAndroid(path) {
   const db = new DatabaseSync(path, { readOnly: true });
@@ -158,12 +170,7 @@ function labelFor(type) {
 }
 
 function learnName(jid, name) {
-  const prev = contacts[jid] || {};
-  contacts[jid] = {
-    id: jid, name: name || prev.name || '', notify: prev.notify || '',
-    phone: jid.replace('@s.whatsapp.net', '').replace('@g.us', ''),
-    isGroup: jid.endsWith('@g.us'),
-  };
+  store.upsertContact(jid, { name });
 }
 
 // ── Merge ───────────────────────────────────────────────
@@ -171,39 +178,36 @@ function learnName(jid, name) {
 const kind = detect(file);
 console.log(`📂 ${basename(file)} → detected: ${kind}`);
 
-const extract = { android: fromAndroid, 'android-legacy': fromAndroidLegacy, ios: fromIOS, txt: fromTxt }[kind];
+const extract = { android: fromAndroid, 'android-legacy': fromAndroidLegacy, ios: fromIOS, txt: fromTxt, 'wa-json': fromWaJson }[kind];
 const incoming = extract(file).filter((m) => m.jid && m.ts > 0 && (m.text || '').length);
 console.log(`   ${incoming.length} messages read from the backup`);
 
-let added = 0, dupes = 0, newChats = 0;
-let oldestBefore = Infinity, oldestAfter = Infinity;
-for (const list of Object.values(messages)) if (list[0]) oldestBefore = Math.min(oldestBefore, list[0].ts);
+let added = 0, dupes = 0;
+const chatsBefore = store.chatCount();
+const oldestBefore = oldestOverall();
 
-for (const m of incoming) {
-  const list = (messages[m.jid] ||= (newChats++, []));
-  if (list.some((x) => x.id === m.id)) { dupes++; continue; }
-  list.push({ id: m.id, fromMe: m.fromMe, ts: m.ts, sender: m.sender, name: m.name, text: m.text, type: 'text' });
-  added++;
+store.transaction(() => {
+  for (const m of incoming) {
+    if (store.insertMessage(m)) added++; else dupes++;
+    store.upsertContact(m.jid);
+  }
+});
+
+function oldestOverall() {
+  let oldest = Infinity;
+  for (const c of store.chatSummaries()) {
+    const o = store.oldestMessage(c.jid)?.ts;
+    if (o && o < oldest) oldest = o;
+  }
+  return oldest;
 }
-for (const [jid, list] of Object.entries(messages)) {
-  list.sort((a, b) => a.ts - b.ts);
-  if (list.length > MAX) messages[jid] = list.slice(-MAX);
-  if (!contacts[jid]) learnName(jid, '');
-  if (messages[jid][0]) oldestAfter = Math.min(oldestAfter, messages[jid][0].ts);
-}
+const oldestAfter = oldestOverall();
 
 const fmt = (t) => Number.isFinite(t)
   ? new Date(t * 1000).toLocaleString('en-GB', { timeZone: 'Asia/Hong_Kong' })
   : '—';
-console.log(`   +${added} new, ${dupes} already present, ${newChats} new chats`);
+console.log(`   +${added} new, ${dupes} already present, ` +
+  `${store.chatCount() - chatsBefore} new chats`);
 console.log(`   oldest: ${fmt(oldestBefore)} → ${fmt(oldestAfter)}`);
-console.log(`   totals: ${Object.keys(messages).length} chats, ` +
-  `${Object.values(messages).reduce((n, l) => n + l.length, 0)} messages`);
-
-if (dryRun) {
-  console.log('\n🔍 --dry-run: nothing written.');
-} else {
-  writeFileSync(MSGS_PATH, JSON.stringify(messages));
-  writeFileSync(CONTACTS_PATH, JSON.stringify(contacts));
-  console.log('\n💾 Written. Restart the bridge to pick it up: wa stop && wa start');
-}
+console.log(`   totals: ${store.chatCount()} chats, ${store.messageCount()} messages`);
+console.log('\n💾 Written to wa.db. Restart the bridge to pick it up: wa stop && wa start');

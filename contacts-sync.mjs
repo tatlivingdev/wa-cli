@@ -12,13 +12,13 @@
 // scripting Contacts.app is allowed, so that is the route used.
 
 import { execFileSync } from 'child_process';
-import { readFileSync, writeFileSync, mkdtempSync } from 'fs';
+import { writeFileSync, mkdtempSync } from 'fs';
 import { join, dirname } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath } from 'url';
+import * as store from './store.mjs';
 
 const DIR = process.env.WA_DATA_DIR || dirname(fileURLToPath(import.meta.url));
-const CACHE = join(DIR, 'contacts-cache.json');
 const args = process.argv.slice(2);
 const apply = args.includes('--apply');
 const host = args.find((a) => !a.startsWith('-'));
@@ -85,16 +85,17 @@ for (const line of rows) {
   }
 }
 
-const contacts = JSON.parse(readFileSync(CACHE, 'utf8'));
+store.open(DIR);
 let named = 0, same = 0, miss = 0;
 const samples = [];
-for (const [jid, c] of Object.entries(contacts)) {
-  if (c.isGroup || !jid.endsWith('@s.whatsapp.net')) continue;
-  const name = book.get(jid.split('@')[0]);
+const updates = [];
+for (const c of store.allContacts()) {
+  if (c.isGroup || !c.id.endsWith('@s.whatsapp.net')) continue;
+  const name = book.get(c.phone);
   if (!name) { miss++; continue; }
   if (c.name === name) { same++; continue; }
-  if (samples.length < 8) samples.push(`  ${jid.split('@')[0]} → ${name}`);
-  c.name = name;
+  if (samples.length < 8) samples.push(`  ${c.phone} → ${name}`);
+  updates.push([c.id, name]);
   named++;
 }
 
@@ -102,8 +103,10 @@ console.log(`📇 ${host || 'this Mac'}: ${rows.length} people, ${numbers} numbe
 console.log(`   ${named} newly named, ${same} already correct, ${miss} not in the address book`);
 samples.forEach((s) => console.log(s));
 if (apply) {
-  writeFileSync(CACHE, JSON.stringify(contacts));
-  console.log('\n💾 Written. Restart the bridge to pick it up: wa stop && wa start');
+  store.transaction(() => {
+    for (const [jid, name] of updates) store.upsertContact(jid, { name });
+  });
+  console.log('\n💾 Written to wa.db. Restart the bridge to pick it up: wa stop && wa start');
 } else {
   console.log('\n🔍 Dry run — pass --apply to write.');
 }

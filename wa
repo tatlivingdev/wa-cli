@@ -23,10 +23,52 @@ _resolve() {
 }
 
 WA_DIR="$(cd "$(dirname "$(_resolve "$0")")" && pwd)"
-WA_PORT="${WA_PORT:-8738}"
-WA_URL="http://127.0.0.1:${WA_PORT}"
-PID_FILE="${WA_DIR}/.server.pid"
 JSON_MODE="${WA_JSON:-0}"
+
+# ── Accounts ─────────────────────────────────────────────
+#
+# A second WhatsApp number is just a second bridge: its own auth, its own cache,
+# its own port. The unnamed account keeps living in the install directory so
+# nothing has to move; named ones get ~/.wa/<name>.
+
+WA_ACCOUNT="${WA_ACCOUNT:-}"
+if [[ "${1:-}" == "-a" || "${1:-}" == "--account" ]]; then
+  WA_ACCOUNT="${2:-}"
+  [[ -z "$WA_ACCOUNT" ]] && { echo "Usage: wa -a <account> <command>" >&2; exit 1; }
+  shift 2
+fi
+
+WA_ACCOUNTS_HOME="${WA_ACCOUNTS_HOME:-${HOME}/.wa}"
+
+if [[ -n "$WA_ACCOUNT" ]]; then
+  if [[ ! "$WA_ACCOUNT" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    echo "❌ Account names may only contain letters, digits, - and _" >&2
+    exit 1
+  fi
+  WA_DATA_DIR="${WA_ACCOUNTS_HOME}/${WA_ACCOUNT}"
+  mkdir -p "$WA_DATA_DIR"
+  # Each account keeps the port it was first given, so URLs stay stable.
+  if [[ -z "${WA_PORT:-}" ]]; then
+    if [[ -f "${WA_DATA_DIR}/port" ]]; then
+      WA_PORT=$(<"${WA_DATA_DIR}/port")
+    else
+      WA_PORT=8739
+      while lsof -ti ":${WA_PORT}" -sTCP:LISTEN >/dev/null 2>&1 || \
+            grep -qxs "$WA_PORT" "${WA_ACCOUNTS_HOME}"/*/port 2>/dev/null; do
+        WA_PORT=$((WA_PORT + 1))
+      done
+      echo "$WA_PORT" > "${WA_DATA_DIR}/port"
+    fi
+  fi
+else
+  WA_DATA_DIR="$WA_DIR"
+  WA_PORT="${WA_PORT:-8738}"
+fi
+
+WA_URL="http://127.0.0.1:${WA_PORT}"
+PID_FILE="${WA_DATA_DIR}/.server.pid"
+LOG_FILE="${WA_DATA_DIR}/server.log"
+export WA_DATA_DIR WA_PORT
 
 # ── Helpers ──────────────────────────────────────────────
 
@@ -64,9 +106,9 @@ _ensure_running() {
 
 _start_server() {
   cd "$WA_DIR"
-  WA_PORT="$WA_PORT" nohup node server.js > "${WA_DIR}/server.log" 2>&1 &
+  nohup node server.js > "$LOG_FILE" 2>&1 &
   echo $! > "$PID_FILE"
-  echo "✅ Server started (PID: $!)" >&2
+  echo "✅ Server started (PID: $!${WA_ACCOUNT:+, account: $WA_ACCOUNT, port: $WA_PORT})" >&2
 }
 
 _api_get() {
@@ -375,6 +417,66 @@ cmd_recent() {
   " "$resp"
 }
 
+cmd_grep() {
+  local term="${1:-}"
+  local limit="${2:-30}"
+  if [[ -z "$term" ]]; then
+    echo "Usage: wa grep <text> [count]" >&2
+    echo "  Searches the text of every stored message." >&2
+    exit 1
+  fi
+  _ensure_running
+
+  local encoded resp
+  encoded=$(node -e "process.stdout.write(encodeURIComponent(process.argv[1]))" "$term")
+  resp=$(_api_get "/search?q=${encoded}&limit=${limit}")
+  [[ -z "$resp" ]] && { echo "❌ Search failed" >&2; exit 1; }
+  if [[ "$JSON_MODE" == "1" ]]; then echo "$resp"; return; fi
+
+  node -e "
+    const d = JSON.parse(process.argv[1]);
+    const term = process.argv[2];
+    if (d.error) { console.error(d.error); process.exit(1); }
+    if (!d.count) { console.log('No messages containing: ' + term); process.exit(0); }
+    const fmt = ts => new Date(ts * 1000).toLocaleString('en-GB', {
+      timeZone: 'Asia/Hong_Kong', year: '2-digit', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hour12: false,
+    });
+    console.log('🔎 ' + d.count + ' message(s) containing \"' + term + '\"');
+    console.log('');
+    d.results.slice().reverse().forEach(m => {
+      const who = m.fromMe ? 'me' : (m.name || m.chat);
+      // Show the line the term is on, so long messages stay readable
+      const line = (m.text || '').split('\n').find(l => l.includes(term)) || m.text || '';
+      console.log('  [' + fmt(m.ts) + '] ' + m.chat + ' · ' + who);
+      console.log('      ' + line.trim().slice(0, 160));
+    });
+    console.log('');
+    console.log('Read the chat: wa read \"<name>\"');
+  " "$resp" "$term"
+}
+
+cmd_accounts() {
+  printf "%-14s %-6s %-12s %s\n" ACCOUNT PORT STATUS DATA
+  local port status
+  port=8738
+  status=$(curl -sf -m 2 "http://127.0.0.1:${port}/version" 2>/dev/null \
+    | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{try{console.log(JSON.parse(d).status)}catch{console.log('stopped')}})" 2>/dev/null)
+  printf "%-14s %-6s %-12s %s\n" "(default)" "$port" "${status:-stopped}" "$WA_DIR"
+
+  local dir name p
+  for dir in "${WA_ACCOUNTS_HOME}"/*/; do
+    [[ -d "$dir" ]] || continue
+    name=$(basename "$dir")
+    p=$(cat "${dir}port" 2>/dev/null || echo "?")
+    status=$(curl -sf -m 2 "http://127.0.0.1:${p}/version" 2>/dev/null \
+      | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{try{console.log(JSON.parse(d).status)}catch{console.log('stopped')}})" 2>/dev/null)
+    printf "%-14s %-6s %-12s %s\n" "$name" "$p" "${status:-stopped}" "${dir%/}"
+  done
+  echo
+  echo "Use another account with:  wa -a <account> <command>"
+}
+
 cmd_names() {
   node "${WA_DIR}/contacts-sync.mjs" "$@"
 }
@@ -562,7 +664,7 @@ cmd_qr() {
       if [[ $waited -ge 45 ]]; then
         _qr_cleanup
         trap - INT TERM
-        echo "❌ No QR code after 45s. Check: tail ${WA_DIR}/server.log" >&2
+        echo "❌ No QR code after 45s. Check: tail ${LOG_FILE}" >&2
         exit 1
       fi
     fi
@@ -648,16 +750,21 @@ cmd_help() {
   cat <<'HELP'
 wa — WhatsApp CLI for humans and AI agents
 
+USAGE
+  wa [-a <account>] <command> [args]     -a runs a second WhatsApp number
+
 COMMANDS
   wa send <phone> <message>     Send a WhatsApp message
   wa send-stdin <phone>         Send message from stdin (multiline / special chars)
   wa chats [count]              Recent conversations (newest first)
   wa read <name|phone> [count]  Read a conversation
   wa recent [count]             Latest messages across all chats
+  wa grep <text> [count]        Search the text of every stored message
   wa history <name|phone> [n]   Pull older messages from WhatsApp
   wa tui                        Full-screen reader — chat list, then conversation
   wa import <backup>            Import a phone backup (msgstore.db / ChatStorage.sqlite / .txt)
   wa names [user@host] --apply  Name chats from macOS Contacts (local or over SSH)
+  wa accounts                   List WhatsApp accounts and their ports
   wa logout                     Unlink this device and clear the session
   wa search <name>              Search contacts by name or number
   wa contacts                   List all cached contacts
@@ -707,6 +814,8 @@ case "$cmd" in
   tui|ui)     cmd_tui "$@" ;;
   import)     cmd_import "$@" ;;
   names)      cmd_names "$@" ;;
+  accounts)   cmd_accounts ;;
+  grep|find)  cmd_grep "${1:-}" "${2:-}" ;;
   search)     cmd_search "$@" ;;
   contacts)   cmd_contacts ;;
   status)     cmd_status ;;

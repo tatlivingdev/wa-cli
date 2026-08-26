@@ -91,6 +91,7 @@ const S = {
   chats: [], shown: [], sel: 0, top: 0,
   chat: null, msgs: [], scroll: 0,
   query: '', draft: '',
+  book: null, picks: [], pickSel: 0, pickQ: '',
   status: '?', rev: -1, note: '',
   rows: out.rows || 24, cols: out.columns || 80,
 };
@@ -105,6 +106,30 @@ async function loadChats() {
   const d = await api('/chats?limit=2000');
   S.chats = d.chats || [];
   applyFilter();
+}
+
+// The picker searches every known contact, not just the ones that already have
+// a chat, so the list is pulled once the first time it is opened.
+async function loadBook() {
+  if (S.book) return;
+  const d = await api('/contacts');
+  S.book = (d.contacts || []).filter((c) => !c.isGroup && c.phone);
+}
+
+function filterPicks() {
+  const q = S.pickQ.trim().toLowerCase();
+  const digits = q.replace(/\D/g, '');
+  let r = q ? (S.book || []).filter(
+    (c) => (c.name || '').toLowerCase().includes(q) ||
+           (c.notify || '').toLowerCase().includes(q) ||
+           (digits && c.phone.includes(digits))
+  ).slice(0, 300) : [];
+  // A bare number never had to be in the address book to be messaged.
+  if (digits.length >= 7 && !r.some((c) => c.phone === digits)) {
+    r.unshift({ id: `${digits}@s.whatsapp.net`, name: '', phone: digits, isGroup: false });
+  }
+  S.picks = r;
+  if (S.pickSel >= r.length) S.pickSel = Math.max(0, r.length - 1);
 }
 
 async function loadMsgs() {
@@ -162,7 +187,19 @@ function build() {
   const lines = [];
 
   const dot = S.status === 'connected' ? `${GRN}●${R}` : `${YEL}●${R}`;
-  if (S.view === 'list') {
+  if (S.view === 'pick') {
+    lines.push(` ${dot} ${BOLD}New message${R} ${DIM}type a name or number${R}`);
+    for (let i = 0; i < body; i++) {
+      const c = S.picks[i];
+      if (!c) {
+        lines.push(!S.picks.length && S.pickQ ? (i === 0 ? `  ${DIM}nobody matches "${S.pickQ}"${R}` : '') : '');
+        continue;
+      }
+      const label = c.name || c.notify || `${DIM}(not in contacts)${R}`;
+      const row = ` +${padTo(c.phone, 16)} ${label}`;
+      lines.push(i === S.pickSel ? `${INV}${padTo(` +${padTo(c.phone, 16)} ${c.name || c.notify || '(not in contacts)'}`, cols)}${R}` : row);
+    }
+  } else if (S.view === 'list') {
     const head = ` ${dot} ${BOLD}WhatsApp${R} ${DIM}${S.shown.length}${S.query ? `/${S.chats.length}` : ''} chats${R}`;
     lines.push(head);
 
@@ -201,11 +238,17 @@ function build() {
   }
 
   let foot;
-  if (S.mode === 'search') foot = `${YEL} /${S.query}${R}${DIM}   Enter keep · Esc clear${R}`;
-  else if (S.mode === 'compose') foot = `${GRN} > ${S.draft}${R}${DIM}   Enter send · Esc cancel${R}`;
+  if (S.view === 'pick') foot = `${YEL} to: ${S.pickQ}▏${R}${DIM}  ↑↓ pick · Enter compose · Esc cancel${R}`;
+  else if (S.mode === 'search') foot = `${YEL} /${S.query}▏${R}${DIM}   Enter keep · Esc clear${R}`;
+  else if (S.mode === 'compose') {
+    // Keep the tail of a long line visible while typing.
+    const room = cols - 12;
+    const shown = width(S.draft) > room ? '…' + clip([...S.draft].reverse().join(''), room).split('').reverse().join('') : S.draft;
+    foot = `${GRN} > ${shown}▏${R}${DIM}  Enter send · Esc cancel${R}`;
+  }
   else if (S.note) foot = ` ${S.note}`;
-  else if (S.view === 'list') foot = `${DIM} ↑↓ move · Enter open · / search · r refresh · q quit${R}`;
-  else foot = `${DIM} ↑↓ scroll · PgUp/PgDn · g/G · i reply · Esc back · q quit${R}`;
+  else if (S.view === 'list') foot = `${DIM} ↑↓ move · Enter open · n new · / search · r refresh · q quit${R}`;
+  else foot = `${DIM} ↑↓ scroll · i/Enter reply · n new · Esc back · q quit${R}`;
   lines.push(foot);
   return lines;
 }
@@ -252,6 +295,17 @@ async function openSel() {
   paint(true);
 }
 
+async function startPicked() {
+  const c = S.picks[S.pickSel];
+  if (!c) return;
+  S.chat = { jid: c.id, name: c.name || c.notify || `+${c.phone}`, phone: c.phone };
+  S.msgs = []; S.scroll = 0; S.view = 'chat'; S.mode = 'compose'; S.draft = '';
+  flowCache.key = '';
+  paint(true);
+  try { await loadMsgs(); } catch {}   // a brand-new chat simply has none
+  paint(true);
+}
+
 async function send() {
   const text = S.draft.trim();
   S.draft = ''; S.mode = null;
@@ -263,26 +317,54 @@ async function send() {
     });
     S.note = `${GRN}✓ sent${R}`;
     setTimeout(() => { S.note = ''; schedule(); }, 1500).unref?.();
-    await loadMsgs();
+    // The sent copy only reaches the cache once WhatsApp echoes it back, which
+    // takes a moment; show it straight away so the reply does not seem lost.
+    S.msgs = [...S.msgs, {
+      id: `local-${Date.now()}`, fromMe: true, ts: Math.floor(Date.now() / 1000),
+      sender: '', name: '', text, type: 'text',
+    }];
+    flowCache.key = '';
     S.scroll = 0;
+    paint();
+    await loadChats();   // a first message makes the chat appear in the list
   } catch (e) {
     S.note = `${YEL}⚠ send failed: ${e.message}${R}`;
   }
 }
 
+// Backspace, Ctrl-U (clear) and Ctrl-W (drop last word) in every text field.
+function edit(cur, k) {
+  if (k === '\x7f' || k === '\b') return cur.slice(0, -1);
+  if (k === '\x15') return '';
+  if (k === '\x17') return cur.replace(/\s*\S+\s*$/, '');
+  if (k >= ' ' && k !== '\x7f') return cur + k;
+  return cur;
+}
+
 async function onKey(k) {
+  if (S.view === 'pick') {
+    if (k === '\x1b' || k === '\x03') { S.view = 'list'; S.pickQ = ''; S.picks = []; paint(true); return; }
+    if (k === '\r' || k === '\n') return startPicked();
+    if (k === '\x1b[B') { S.pickSel = Math.min(S.pickSel + 1, Math.max(0, S.picks.length - 1)); return; }
+    if (k === '\x1b[A') { S.pickSel = Math.max(0, S.pickSel - 1); return; }
+    const next = edit(S.pickQ, k);
+    if (next !== S.pickQ) { S.pickQ = next; S.pickSel = 0; filterPicks(); }
+    return;
+  }
+
   if (S.mode === 'search') {
     if (k === '\r' || k === '\n') S.mode = null;
     else if (k === '\x1b') { S.query = ''; applyFilter(); S.mode = null; }
-    else if (k === '\x7f') { S.query = S.query.slice(0, -1); applyFilter(); }
-    else if (k >= ' ') { S.query += k; applyFilter(); S.sel = 0; S.top = 0; }
+    else {
+      const next = edit(S.query, k);
+      if (next !== S.query) { S.query = next; applyFilter(); S.sel = 0; S.top = 0; }
+    }
     return;
   }
   if (S.mode === 'compose') {
     if (k === '\r' || k === '\n') return send();
     if (k === '\x1b') { S.draft = ''; S.mode = null; return; }
-    if (k === '\x7f') S.draft = S.draft.slice(0, -1);
-    else if (k >= ' ') S.draft += k;
+    S.draft = edit(S.draft, k);
     return;
   }
 
@@ -297,12 +379,18 @@ async function onKey(k) {
     case 'G': S.view === 'list' ? (S.sel = S.shown.length - 1) : (S.scroll = 0); break;
     case '\r': case '\n': case 'l': case '\x1b[C':
       if (S.view === 'list') return openSel();
+      if (S.view === 'chat') { S.mode = 'compose'; S.draft = ''; }
       break;
     case '\x1b': case 'h': case '\x1b[D':
       if (S.view === 'chat') { S.view = 'list'; paint(true); return; }
       if (S.query) { S.query = ''; applyFilter(); }
       break;
     case '/': if (S.view === 'list') { S.mode = 'search'; S.query = ''; applyFilter(); } break;
+    case 'n':
+      try { await loadBook(); } catch (e) { S.note = `${YEL}⚠ ${e.message}${R}`; break; }
+      S.view = 'pick'; S.pickQ = ''; S.pickSel = 0; filterPicks();
+      paint(true);
+      break;
     case 'i': if (S.view === 'chat') { S.mode = 'compose'; S.draft = ''; } break;
     case 'r':
       try { await loadChats(); if (S.view === 'chat') await loadMsgs(); } catch {}

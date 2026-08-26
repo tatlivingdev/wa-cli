@@ -87,6 +87,8 @@ wa search "张三"
 | `wa chats [数量]` | 最近的会话列表（最新排前）|
 | `wa read <姓名\|手机号> [数量]` | 读取单个会话 |
 | `wa recent [数量]` | 所有会话中最新的消息 |
+| `wa grep <文字> [数量]` | 搜索所有已保存消息的内容 |
+| `wa accounts` | 列出所有 WhatsApp 账号与端口 |
 | `wa history <姓名\|手机号> [数量]` | 向 WhatsApp 索取更早的消息 |
 | `wa tui` | 全屏阅读界面：会话列表 → 会话内容（可通过 SSH 远程使用）|
 | `wa import <备份>` | 导入手机备份（`msgstore.db`、`ChatStorage.sqlite`、导出的 `.txt`）|
@@ -164,7 +166,6 @@ curl http://127.0.0.1:8738/status
 | `WA_JSON` | `0` | 设为 `1` 启用 JSON 输出 |
 | `WA_DATA_DIR` | 安装目录 | 认证信息和缓存的存储位置 |
 | `WA_LOG_LEVEL` | `silent` | 日志级别（`debug`、`info`、`warn`、`error`） |
-| `WA_MAX_MSGS` | `2000` | 每个会话保留的消息数 |
 | `WA_CLIENT_NAME` | `wa-cli` | 已连接设备中显示的名称 |
 
 ## 工作原理

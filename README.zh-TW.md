@@ -87,6 +87,8 @@ wa search "陳大文"
 | `wa chats [數量]` | 最近的對話列表（最新排前）|
 | `wa read <姓名\|電話> [數量]` | 讀取單一對話 |
 | `wa recent [數量]` | 所有對話中最新的訊息 |
+| `wa grep <文字> [數量]` | 搜尋所有已儲存訊息的內容 |
+| `wa accounts` | 列出所有 WhatsApp 帳號與連接埠 |
 | `wa history <姓名\|電話> [數量]` | 向 WhatsApp 索取更舊的訊息 |
 | `wa tui` | 全螢幕閱讀介面：對話列表 → 對話內容（可透過 SSH 遠端使用）|
 | `wa import <備份>` | 匯入手機備份（`msgstore.db`、`ChatStorage.sqlite`、匯出的 `.txt`）|
@@ -164,7 +166,6 @@ curl http://127.0.0.1:8738/status
 | `WA_JSON` | `0` | 設為 `1` 啟用 JSON 輸出 |
 | `WA_DATA_DIR` | 安裝目錄 | 認證資訊和快取的儲存位置 |
 | `WA_LOG_LEVEL` | `silent` | 日誌等級（`debug`、`info`、`warn`、`error`） |
-| `WA_MAX_MSGS` | `2000` | 每個對話保留的訊息數 |
 | `WA_CLIENT_NAME` | `wa-cli` | 已連結裝置中顯示的名稱 |
 
 ## 運作原理

@@ -87,10 +87,12 @@ wa search "Alice"
 | `wa chats [count]` | Recent conversations, newest first |
 | `wa read <name\|phone> [n]` | Read one conversation |
 | `wa recent [count]` | Latest messages across every chat |
+| `wa grep <text> [n]` | Search the text of every stored message |
 | `wa history <name\|phone> [n]` | Ask WhatsApp for older messages |
 | `wa tui` | Full-screen reader — chat list, then conversation (works over SSH) |
 | `wa import <backup>` | Import a phone backup (`msgstore.db`, `ChatStorage.sqlite`, exported `.txt`) |
 | `wa names [user@host] --apply` | Name chats from macOS Contacts — this Mac, or another over SSH |
+| `wa accounts` | List WhatsApp accounts and their ports |
 | `wa search <name>` | Search contacts by name or number |
 | `wa contacts` | List all cached contacts |
 | `wa status` | Show connection status |
@@ -155,6 +157,8 @@ curl http://127.0.0.1:8738/status
 | `/chats` | GET | Recent conversations — `?limit=` `?q=` |
 | `/messages` | GET | Messages — `?jid=`\|`?phone=`\|`?q=` `&limit=` |
 | `/history` | POST | Pull older messages — body: `{ jid\|phone\|q, count }` |
+| `/search` | GET | Search every message — `?q=` `&limit=` `&jid=` |
+| `/version` | GET | Cheap change counter for polling clients |
 | `/resync` | POST | Re-sync contacts and group names |
 
 ## Configuration
@@ -168,7 +172,6 @@ Everything works out of the box. These environment variables are available if yo
 | `WA_JSON` | `0` | Set `1` for JSON output in CLI |
 | `WA_DATA_DIR` | install dir | Storage location for auth & contacts cache |
 | `WA_LOG_LEVEL` | `silent` | Log verbosity (`debug`, `info`, `warn`, `error`) |
-| `WA_MAX_MSGS` | `2000` | Messages kept per chat |
 | `WA_CLIENT_NAME` | `wa-cli` | Device name shown in Linked Devices |
 | `WA_TUI_POLL` | `2000` | `wa tui` refresh interval, ms |
 
