@@ -2,7 +2,7 @@
 //
 // contacts-sync.mjs — name WhatsApp chats from a Mac's address book.
 //
-//   node contacts-sync.mjs [user@host] [--apply]
+//   node contacts-sync.mjs [user@host] [--apply] [--from <dump.tsv>]
 //
 // WhatsApp no longer pushes the phone's address book to linked devices, so most
 // chats show a bare number. macOS Contacts has the same names; this reads them
@@ -12,7 +12,7 @@
 // scripting Contacts.app is allowed, so that is the route used.
 
 import { execFileSync } from 'child_process';
-import { writeFileSync, mkdtempSync } from 'fs';
+import { readFileSync, writeFileSync, mkdtempSync } from 'fs';
 import { join, dirname } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath } from 'url';
@@ -21,9 +21,16 @@ import * as store from './store.mjs';
 const DIR = process.env.WA_DATA_DIR || dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 const apply = args.includes('--apply');
-const host = args.find((a) => !a.startsWith('-'));
+const fromIdx = args.indexOf('--from');
+// A saved dump lets the match run again without needing Contacts.app awake.
+const fromFile = fromIdx >= 0 ? args[fromIdx + 1] : null;
+const host = args.filter((a) => !a.startsWith('-') && a !== fromFile)[0];
 
-const SCRIPT = `tell application "Contacts"
+const SCRIPT = `-- launch, not activate: Contacts must be running to be scripted,
+-- but there is no reason to pull it in front of whatever the Mac is doing.
+tell application "Contacts" to launch
+delay 1
+tell application "Contacts"
 	set ns to name of every person
 	set ps to value of phones of every person
 end tell
@@ -43,6 +50,7 @@ set AppleScript's text item delimiters to od
 return res`;
 
 function dumpAddressBook() {
+  if (fromFile) return readFileSync(fromFile, 'utf8');
   const tmp = join(mkdtempSync(join(tmpdir(), 'wa-')), 'dump.scpt');
   writeFileSync(tmp, SCRIPT);
   if (!host) {
@@ -99,7 +107,7 @@ for (const c of store.allContacts()) {
   named++;
 }
 
-console.log(`📇 ${host || 'this Mac'}: ${rows.length} people, ${numbers} numbers`);
+console.log(`📇 ${fromFile || host || 'this Mac'}: ${rows.length} people, ${numbers} numbers`);
 console.log(`   ${named} newly named, ${same} already correct, ${miss} not in the address book`);
 samples.forEach((s) => console.log(s));
 if (apply) {
