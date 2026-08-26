@@ -90,6 +90,7 @@ wa search "Alice"
 | `wa history <name\|phone> [n]` | Ask WhatsApp for older messages |
 | `wa tui` | Full-screen reader — chat list, then conversation (works over SSH) |
 | `wa import <backup>` | Import a phone backup (`msgstore.db`, `ChatStorage.sqlite`, exported `.txt`) |
+| `wa names [user@host] --apply` | Name chats from macOS Contacts — this Mac, or another over SSH |
 | `wa search <name>` | Search contacts by name or number |
 | `wa contacts` | List all cached contacts |
 | `wa status` | Show connection status |

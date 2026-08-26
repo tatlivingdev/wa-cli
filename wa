@@ -375,6 +375,10 @@ cmd_recent() {
   " "$resp"
 }
 
+cmd_names() {
+  node "${WA_DIR}/contacts-sync.mjs" "$@"
+}
+
 cmd_import() {
   local f="${1:-}"
   if [[ -z "$f" ]]; then
@@ -653,6 +657,7 @@ COMMANDS
   wa history <name|phone> [n]   Pull older messages from WhatsApp
   wa tui                        Full-screen reader — chat list, then conversation
   wa import <backup>            Import a phone backup (msgstore.db / ChatStorage.sqlite / .txt)
+  wa names [user@host] --apply  Name chats from macOS Contacts (local or over SSH)
   wa logout                     Unlink this device and clear the session
   wa search <name>              Search contacts by name or number
   wa contacts                   List all cached contacts
@@ -701,6 +706,7 @@ case "$cmd" in
   history)    cmd_history "${1:-}" "${2:-}" ;;
   tui|ui)     cmd_tui "$@" ;;
   import)     cmd_import "$@" ;;
+  names)      cmd_names "$@" ;;
   search)     cmd_search "$@" ;;
   contacts)   cmd_contacts ;;
   status)     cmd_status ;;

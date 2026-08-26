@@ -90,6 +90,7 @@ wa search "张三"
 | `wa history <姓名\|手机号> [数量]` | 向 WhatsApp 索取更早的消息 |
 | `wa tui` | 全屏阅读界面：会话列表 → 会话内容（可通过 SSH 远程使用）|
 | `wa import <备份>` | 导入手机备份（`msgstore.db`、`ChatStorage.sqlite`、导出的 `.txt`）|
+| `wa names [user@host] --apply` | 用 macOS 通讯录为会话补上名字（本机或通过 SSH 读另一台 Mac）|
 | `wa search <姓名>` | 按姓名或号码搜索联系人 |
 | `wa contacts` | 列出所有缓存的联系人 |
 | `wa status` | 查看连接状态 |
