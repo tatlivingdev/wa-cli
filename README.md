@@ -93,6 +93,7 @@ wa search "Alice"
 | `wa import <backup>` | Import a phone backup (`msgstore.db`, `ChatStorage.sqlite`, exported `.txt`) |
 | `wa names [user@host] --apply` | Name chats from macOS Contacts — this Mac, or another over SSH |
 | `wa accounts` | List WhatsApp accounts and their ports |
+| `wa agent [<account>]` | Show or set the account agents send from |
 | `wa search <name>` | Search contacts by name or number |
 | `wa contacts` | List all cached contacts |
 | `wa status` | Show connection status |
@@ -101,6 +102,35 @@ wa search "Alice"
 | `wa logout` | Unlink this device and clear the session |
 | `wa qr` | Live QR code in the terminal (`--once`, `--big`, `--image`) |
 | `wa help` | Print usage help |
+
+
+## Multiple numbers
+
+A second WhatsApp number is just a second bridge — its own session, its own
+database, its own port:
+
+```bash
+wa -a work qr             # link it
+wa -a work chats          # read it
+wa -a work send 852… "…"  # send from it
+wa accounts               # list every account and its port
+```
+
+The unnamed account keeps living in the install directory, so nothing has to
+move. Named accounts get `~/.wa/<name>`. Inside `wa tui`, press `a` to switch
+between them without restarting.
+
+### The agent account
+
+Nominate one number as the one an AI agent sends from:
+
+```bash
+wa agent work
+```
+
+From then on `wa send` with no `-a` goes out from that number, and it says so.
+Sending as any other number means naming it: `wa -a default send …`. A personal
+number is then never used to message anyone unless it was asked for by name.
 
 ## Using with AI Agents
 

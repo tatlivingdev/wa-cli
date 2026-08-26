@@ -89,6 +89,7 @@ wa search "张三"
 | `wa recent [数量]` | 所有会话中最新的消息 |
 | `wa grep <文字> [数量]` | 搜索所有已保存消息的内容 |
 | `wa accounts` | 列出所有 WhatsApp 账号与端口 |
+| `wa agent [<账号>]` | 查看或设置 AI agent 专用的发送账号 |
 | `wa history <姓名\|手机号> [数量]` | 向 WhatsApp 索取更早的消息 |
 | `wa tui` | 全屏阅读界面：会话列表 → 会话内容（可通过 SSH 远程使用）|
 | `wa import <备份>` | 导入手机备份（`msgstore.db`、`ChatStorage.sqlite`、导出的 `.txt`）|

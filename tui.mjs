@@ -7,7 +7,14 @@
 // only changed rows are written, wrapped text is cached until something moves,
 // and the refresh loop polls a 40-byte counter instead of refetching anything.
 
-const BASE = process.env.WA_URL || `http://127.0.0.1:${process.env.WA_PORT || 8738}`;
+// The roster arrives from `wa`; switching account just re-points BASE, so no
+// restart is needed to look at a second number.
+const ACCOUNTS = (() => {
+  try { return JSON.parse(process.env.WA_ACCOUNTS_JSON || '[]'); } catch { return []; }
+})();
+let BASE = process.env.WA_URL || `http://127.0.0.1:${process.env.WA_PORT || 8738}`;
+let ACCOUNT = ACCOUNTS.find((a) => a.name === (process.env.WA_ACCOUNT || 'default'))
+  || ACCOUNTS[0] || { name: 'default', agent: false };
 const TZ = 'Asia/Hong_Kong';
 const POLL_MS = Number(process.env.WA_TUI_POLL || 2000);
 
@@ -92,6 +99,7 @@ const S = {
   chat: null, msgs: [], scroll: 0,
   query: '', draft: '',
   book: null, picks: [], pickSel: 0, pickQ: '',
+  acctSel: 0,
   status: '?', rev: -1, note: '',
   rows: out.rows || 24, cols: out.columns || 80,
 };
@@ -187,7 +195,17 @@ function build() {
   const lines = [];
 
   const dot = S.status === 'connected' ? `${GRN}●${R}` : `${YEL}●${R}`;
-  if (S.view === 'pick') {
+  if (S.view === 'accounts') {
+    lines.push(` ${dot} ${BOLD}Accounts${R} ${DIM}pick a WhatsApp number${R}`);
+    for (let i = 0; i < body; i++) {
+      const a = ACCOUNTS[i];
+      if (!a) { lines.push(''); continue; }
+      const role = a.agent ? '🤖 agent' : '';
+      const plain = ` ${a.name.padEnd(16)} :${a.port}  ${role}`;
+      lines.push(i === S.acctSel ? `${INV}${padTo(plain, cols)}${R}`
+        : ` ${a.name.padEnd(16)} ${DIM}:${a.port}${R}  ${a.agent ? GRN + role + R : ''}`);
+    }
+  } else if (S.view === 'pick') {
     lines.push(` ${dot} ${BOLD}New message${R} ${DIM}type a name or number${R}`);
     for (let i = 0; i < body; i++) {
       const c = S.picks[i];
@@ -200,7 +218,9 @@ function build() {
       lines.push(i === S.pickSel ? `${INV}${padTo(` +${padTo(c.phone, 16)} ${c.name || c.notify || '(not in contacts)'}`, cols)}${R}` : row);
     }
   } else if (S.view === 'list') {
-    const head = ` ${dot} ${BOLD}WhatsApp${R} ${DIM}${S.shown.length}${S.query ? `/${S.chats.length}` : ''} chats${R}`;
+    // Which number you are looking at matters more than the app's name here.
+    const tag = ACCOUNT.agent ? `${GRN}🤖 ${ACCOUNT.name}${R}` : `${CYN}${ACCOUNT.name}${R}`;
+    const head = ` ${dot} ${tag} ${DIM}${S.shown.length}${S.query ? `/${S.chats.length}` : ''} chats${R}`;
     lines.push(head);
 
     if (S.sel < S.top) S.top = S.sel;
@@ -226,7 +246,8 @@ function build() {
     }
   } else {
     const n = S.msgs.length;
-    lines.push(` ${dot} ${BOLD}${clip(S.chat?.name || '', Math.max(10, cols - 24))}${R} ${DIM}${n} msgs${R}`);
+    const who = ACCOUNT.agent ? `${GRN}🤖${R}` : `${CYN}${ACCOUNT.name}${R}`;
+    lines.push(` ${dot} ${who} ${BOLD}${clip(S.chat?.name || '', Math.max(10, cols - 30))}${R} ${DIM}${n} msgs${R}`);
     const f = flow();
     const maxScroll = Math.max(0, f.length - body);
     S.scroll = Math.min(S.scroll, maxScroll);
@@ -238,7 +259,8 @@ function build() {
   }
 
   let foot;
-  if (S.view === 'pick') foot = `${YEL} to: ${S.pickQ}▏${R}${DIM}  ↑↓ pick · Enter compose · Esc cancel${R}`;
+  if (S.view === 'accounts') foot = `${DIM} ↑↓ pick · Enter switch · Esc cancel${R}`;
+  else if (S.view === 'pick') foot = `${YEL} to: ${S.pickQ}▏${R}${DIM}  ↑↓ pick · Enter compose · Esc cancel${R}`;
   else if (S.mode === 'search') foot = `${YEL} /${S.query}▏${R}${DIM}   Enter keep · Esc clear${R}`;
   else if (S.mode === 'compose') {
     // Keep the tail of a long line visible while typing.
@@ -247,8 +269,8 @@ function build() {
     foot = `${GRN} > ${shown}▏${R}${DIM}  Enter send · Esc cancel${R}`;
   }
   else if (S.note) foot = ` ${S.note}`;
-  else if (S.view === 'list') foot = `${DIM} ↑↓ move · Enter open · n new · / search · r refresh · q quit${R}`;
-  else foot = `${DIM} ↑↓ scroll · i/Enter reply · n new · Esc back · q quit${R}`;
+  else if (S.view === 'list') foot = `${DIM} ↑↓ move · Enter open · n new · / search · a account · q quit${R}`;
+  else foot = `${DIM} ↑↓ scroll · i/Enter reply · n new · a account · Esc back · q quit${R}`;
   lines.push(foot);
   return lines;
 }
@@ -292,6 +314,28 @@ async function openSel() {
   flowCache.key = '';
   paint(true);
   try { await loadMsgs(); } catch (e) { S.note = `${YEL}⚠ ${e.message}${R}`; }
+  paint(true);
+}
+
+async function switchAccount() {
+  const a = ACCOUNTS[S.acctSel];
+  if (!a) return;
+  ACCOUNT = a;
+  BASE = `http://127.0.0.1:${a.port}`;
+  // Everything on screen belongs to the old number — drop it, not merge it.
+  S.chats = []; S.shown = []; S.sel = 0; S.top = 0;
+  S.chat = null; S.msgs = []; S.scroll = 0;
+  S.book = null; S.query = ''; S.rev = -1;
+  S.view = 'list';
+  flowCache.key = '';
+  paint(true);
+  try {
+    await loadChats();
+    S.status = (await api('/version')).status;
+  } catch {
+    S.status = 'offline';
+    S.note = `${YEL}⚠ ${a.name} is not running — start it with: wa -a ${a.name} start${R}`;
+  }
   paint(true);
 }
 
@@ -342,6 +386,14 @@ function edit(cur, k) {
 }
 
 async function onKey(k) {
+  if (S.view === 'accounts') {
+    if (k === '\x1b' || k === 'q' || k === '\x03') { S.view = 'list'; paint(true); return; }
+    if (k === '\r' || k === '\n') return switchAccount();
+    if (k === '\x1b[B' || k === 'j') S.acctSel = Math.min(S.acctSel + 1, ACCOUNTS.length - 1);
+    if (k === '\x1b[A' || k === 'k') S.acctSel = Math.max(0, S.acctSel - 1);
+    return;
+  }
+
   if (S.view === 'pick') {
     if (k === '\x1b' || k === '\x03') { S.view = 'list'; S.pickQ = ''; S.picks = []; paint(true); return; }
     if (k === '\r' || k === '\n') return startPicked();
@@ -392,6 +444,12 @@ async function onKey(k) {
       paint(true);
       break;
     case 'i': if (S.view === 'chat') { S.mode = 'compose'; S.draft = ''; } break;
+    case 'a':
+      if (ACCOUNTS.length < 2) { S.note = `${DIM}only one account — add one with: wa -a <name> qr${R}`; break; }
+      S.acctSel = Math.max(0, ACCOUNTS.findIndex((x) => x.name === ACCOUNT.name));
+      S.view = 'accounts';
+      paint(true);
+      break;
     case 'r':
       try { await loadChats(); if (S.view === 'chat') await loadMsgs(); } catch {}
       break;

@@ -31,24 +31,40 @@ JSON_MODE="${WA_JSON:-0}"
 # its own port. The unnamed account keeps living in the install directory so
 # nothing has to move; named ones get ~/.wa/<name>.
 
+WA_ACCOUNTS_HOME="${WA_ACCOUNTS_HOME:-${HOME}/.wa}"
+AGENT_FILE="${WA_ACCOUNTS_HOME}/agent"
+
+# One account can be nominated as the agent's own number. Anything an AI agent
+# sends on its own initiative goes out from there, so a personal number is never
+# used to message people unless it is named outright.
+_agent_account() {
+  [[ -f "$AGENT_FILE" ]] && cat "$AGENT_FILE" || true
+}
+
 WA_ACCOUNT="${WA_ACCOUNT:-}"
+WA_ACCOUNT_EXPLICIT=0
 if [[ "${1:-}" == "-a" || "${1:-}" == "--account" ]]; then
   WA_ACCOUNT="${2:-}"
   [[ -z "$WA_ACCOUNT" ]] && { echo "Usage: wa -a <account> <command>" >&2; exit 1; }
+  WA_ACCOUNT_EXPLICIT=1
   shift 2
 fi
+[[ "$WA_ACCOUNT" == "default" ]] && WA_ACCOUNT=""
 
-WA_ACCOUNTS_HOME="${WA_ACCOUNTS_HOME:-${HOME}/.wa}"
+# Point every path and the port at one account. Called once at startup and again
+# if a command has to switch (sending from the agent account, for instance).
+_use_account() {
+  WA_ACCOUNT="${1:-}"
+  [[ "$WA_ACCOUNT" == "default" ]] && WA_ACCOUNT=""
 
-if [[ -n "$WA_ACCOUNT" ]]; then
-  if [[ ! "$WA_ACCOUNT" =~ ^[A-Za-z0-9_-]+$ ]]; then
-    echo "❌ Account names may only contain letters, digits, - and _" >&2
-    exit 1
-  fi
-  WA_DATA_DIR="${WA_ACCOUNTS_HOME}/${WA_ACCOUNT}"
-  mkdir -p "$WA_DATA_DIR"
-  # Each account keeps the port it was first given, so URLs stay stable.
-  if [[ -z "${WA_PORT:-}" ]]; then
+  if [[ -n "$WA_ACCOUNT" ]]; then
+    if [[ ! "$WA_ACCOUNT" =~ ^[A-Za-z0-9_-]+$ ]]; then
+      echo "❌ Account names may only contain letters, digits, - and _" >&2
+      exit 1
+    fi
+    WA_DATA_DIR="${WA_ACCOUNTS_HOME}/${WA_ACCOUNT}"
+    mkdir -p "$WA_DATA_DIR"
+    # Each account keeps the port it was first given, so URLs stay stable.
     if [[ -f "${WA_DATA_DIR}/port" ]]; then
       WA_PORT=$(<"${WA_DATA_DIR}/port")
     else
@@ -59,16 +75,25 @@ if [[ -n "$WA_ACCOUNT" ]]; then
       done
       echo "$WA_PORT" > "${WA_DATA_DIR}/port"
     fi
+  else
+    WA_DATA_DIR="$WA_DIR"
+    WA_PORT=8738
   fi
-else
-  WA_DATA_DIR="$WA_DIR"
-  WA_PORT="${WA_PORT:-8738}"
-fi
 
-WA_URL="http://127.0.0.1:${WA_PORT}"
-PID_FILE="${WA_DATA_DIR}/.server.pid"
-LOG_FILE="${WA_DATA_DIR}/server.log"
-export WA_DATA_DIR WA_PORT
+  WA_URL="http://127.0.0.1:${WA_PORT}"
+  PID_FILE="${WA_DATA_DIR}/.server.pid"
+  LOG_FILE="${WA_DATA_DIR}/server.log"
+  export WA_DATA_DIR WA_PORT
+}
+
+_PORT_OVERRIDE="${WA_PORT:-}"
+_use_account "$WA_ACCOUNT"
+# An explicit WA_PORT still wins, for anyone running a bridge somewhere unusual.
+if [[ -n "$_PORT_OVERRIDE" ]]; then
+  WA_PORT="$_PORT_OVERRIDE"
+  WA_URL="http://127.0.0.1:${WA_PORT}"
+  export WA_PORT
+fi
 
 # ── Helpers ──────────────────────────────────────────────
 
@@ -157,6 +182,23 @@ cmd_status() {
   esac
 }
 
+# Sending is the one thing that must not pick an account by accident. With an
+# agent account nominated, an un-flagged send goes out from it; sending as any
+# other number means naming it with -a.
+_route_send() {
+  local agent
+  agent="$(_agent_account)"
+  [[ -z "$agent" ]] && return 0
+  if [[ $WA_ACCOUNT_EXPLICIT -eq 1 ]]; then
+    if [[ "${WA_ACCOUNT:-default}" != "$agent" ]]; then
+      echo "↪ sending as '${WA_ACCOUNT:-default}' (not the agent account)" >&2
+    fi
+    return 0
+  fi
+  _use_account "$agent"
+  echo "↪ sending from agent account '$agent'" >&2
+}
+
 cmd_send() {
   local phone="${1:-}"
   shift || true
@@ -168,6 +210,7 @@ cmd_send() {
     exit 1
   fi
 
+  _route_send
   _ensure_running
 
   # Build JSON payload safely via node (handles all special chars)
@@ -456,13 +499,51 @@ cmd_grep() {
   " "$resp" "$term"
 }
 
+cmd_agent() {
+  local target="${1:-}"
+  mkdir -p "$WA_ACCOUNTS_HOME"
+
+  if [[ "$target" == "--clear" ]]; then
+    rm -f "$AGENT_FILE"
+    echo "🤖 Agent account cleared — sends now go from whichever account is named."
+    return
+  fi
+
+  if [[ -z "$target" ]]; then
+    local cur
+    cur="$(_agent_account)"
+    if [[ -z "$cur" ]]; then
+      echo "🤖 No agent account set."
+      echo "   Set one with:  wa agent <account>"
+      echo "   Until then an un-flagged 'wa send' uses the default account."
+    else
+      echo "🤖 Agent account: $cur"
+      echo "   'wa send' without -a goes out from this number."
+      echo "   Any other account has to be named:  wa -a <account> send ..."
+    fi
+    return
+  fi
+
+  if [[ "$target" != "default" && ! -d "${WA_ACCOUNTS_HOME}/${target}" ]]; then
+    echo "❌ No such account: $target" >&2
+    echo "   Create it first:  wa -a $target qr" >&2
+    exit 1
+  fi
+  echo "$target" > "$AGENT_FILE"
+  echo "🤖 Agent account set to '$target'."
+  echo "   'wa send' without -a now goes out from this number."
+}
+
 cmd_accounts() {
-  printf "%-14s %-6s %-12s %s\n" ACCOUNT PORT STATUS DATA
+  local agent
+  agent="$(_agent_account)"
+  printf "%-14s %-6s %-12s %-7s %s\n" ACCOUNT PORT STATUS ROLE DATA
   local port status
   port=8738
   status=$(curl -sf -m 2 "http://127.0.0.1:${port}/version" 2>/dev/null \
-    | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{try{console.log(JSON.parse(d).status)}catch{console.log('stopped')}})" 2>/dev/null)
-  printf "%-14s %-6s %-12s %s\n" "(default)" "$port" "${status:-stopped}" "$WA_DIR"
+    | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{try{console.log(JSON.parse(d).status)}catch{console.log('stopped')}})" 2>/dev/null || true)
+  printf "%-14s %-6s %-12s %-7s %s\n" "(default)" "$port" "${status:-stopped}" \
+    "$([[ "$agent" == "default" ]] && echo "agent" || echo "-")" "$WA_DIR"
 
   local dir name p
   for dir in "${WA_ACCOUNTS_HOME}"/*/; do
@@ -470,11 +551,14 @@ cmd_accounts() {
     name=$(basename "$dir")
     p=$(cat "${dir}port" 2>/dev/null || echo "?")
     status=$(curl -sf -m 2 "http://127.0.0.1:${p}/version" 2>/dev/null \
-      | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{try{console.log(JSON.parse(d).status)}catch{console.log('stopped')}})" 2>/dev/null)
-    printf "%-14s %-6s %-12s %s\n" "$name" "$p" "${status:-stopped}" "${dir%/}"
+      | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{try{console.log(JSON.parse(d).status)}catch{console.log('stopped')}})" 2>/dev/null || true)
+    printf "%-14s %-6s %-12s %-7s %s\n" "$name" "$p" "${status:-stopped}" \
+      "$([[ "$agent" == "$name" ]] && echo "agent" || echo "-")" "${dir%/}"
   done
   echo
   echo "Use another account with:  wa -a <account> <command>"
+  [[ -n "$agent" ]] && echo "Agents send from '$agent' unless another is named." \
+                    || echo "No agent account set — 'wa agent <name>' nominates one."
 }
 
 cmd_names() {
@@ -493,6 +577,24 @@ cmd_import() {
 
 cmd_tui() {
   _ensure_running
+  # Hand the TUI the whole roster so it can switch accounts without restarting.
+  WA_ACCOUNTS_JSON=$(
+    node -e "
+      const fs = require('fs'), path = require('path');
+      const home = process.argv[1], dflt = process.argv[2], agent = process.argv[3];
+      const out = [{ name: 'default', port: 8738, dir: dflt, agent: agent === 'default' }];
+      try {
+        for (const n of fs.readdirSync(home)) {
+          const pf = path.join(home, n, 'port');
+          if (!fs.existsSync(pf)) continue;
+          out.push({ name: n, port: Number(fs.readFileSync(pf, 'utf8').trim()),
+                     dir: path.join(home, n), agent: agent === n });
+        }
+      } catch {}
+      process.stdout.write(JSON.stringify(out));
+    " "$WA_ACCOUNTS_HOME" "$WA_DIR" "$(_agent_account)"
+  )
+  export WA_ACCOUNTS_JSON WA_ACCOUNT
   exec node "${WA_DIR}/tui.mjs" "$@"
 }
 
@@ -765,6 +867,7 @@ COMMANDS
   wa import <backup>            Import a phone backup (msgstore.db / ChatStorage.sqlite / .txt)
   wa names [user@host] --apply  Name chats from macOS Contacts (local or over SSH)
   wa accounts                   List WhatsApp accounts and their ports
+  wa agent [<account>]          Show or set the account agents send from
   wa logout                     Unlink this device and clear the session
   wa search <name>              Search contacts by name or number
   wa contacts                   List all cached contacts
@@ -815,6 +918,7 @@ case "$cmd" in
   import)     cmd_import "$@" ;;
   names)      cmd_names "$@" ;;
   accounts)   cmd_accounts ;;
+  agent)      cmd_agent "${1:-}" ;;
   grep|find)  cmd_grep "${1:-}" "${2:-}" ;;
   search)     cmd_search "$@" ;;
   contacts)   cmd_contacts ;;

@@ -89,6 +89,7 @@ wa search "陳大文"
 | `wa recent [數量]` | 所有對話中最新的訊息 |
 | `wa grep <文字> [數量]` | 搜尋所有已儲存訊息的內容 |
 | `wa accounts` | 列出所有 WhatsApp 帳號與連接埠 |
+| `wa agent [<帳號>]` | 查看或設定 AI agent 專用的發送帳號 |
 | `wa history <姓名\|電話> [數量]` | 向 WhatsApp 索取更舊的訊息 |
 | `wa tui` | 全螢幕閱讀介面：對話列表 → 對話內容（可透過 SSH 遠端使用）|
 | `wa import <備份>` | 匯入手機備份（`msgstore.db`、`ChatStorage.sqlite`、匯出的 `.txt`）|
