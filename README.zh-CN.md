@@ -31,7 +31,7 @@ git clone https://github.com/tatlivingdev/wa-cli.git
 cd wa-cli
 ./install.sh        # 安装依赖 + 把 wa 加到 PATH
 
-wa qr               # 打开二维码，用手机 WhatsApp 扫
+wa qr               # 直接在终端显示二维码，用手机 WhatsApp 扫
 wa send 8613800138000 "来自终端的问候！"
 ```
 
@@ -84,12 +84,19 @@ wa search "张三"
 |---|---|
 | `wa send <手机号> <消息>` | 发送文字消息 |
 | `wa send-stdin <手机号>` | 从 stdin 读取消息发送（支持多行） |
+| `wa chats [数量]` | 最近的会话列表（最新排前）|
+| `wa read <姓名\|手机号> [数量]` | 读取单个会话 |
+| `wa recent [数量]` | 所有会话中最新的消息 |
+| `wa history <姓名\|手机号> [数量]` | 向 WhatsApp 索取更早的消息 |
+| `wa tui` | 全屏终端界面（可通过 SSH 远程使用）|
+| `wa import <备份>` | 导入手机备份（`msgstore.db`、`ChatStorage.sqlite`、导出的 `.txt`）|
 | `wa search <姓名>` | 按姓名或号码搜索联系人 |
 | `wa contacts` | 列出所有缓存的联系人 |
 | `wa status` | 查看连接状态 |
 | `wa start` | 手动启动后台服务 |
 | `wa stop` | 停止后台服务 |
-| `wa qr` | 显示登录二维码 |
+| `wa logout` | 解除本机连接并清除 session |
+| `wa qr` | 在终端实时显示登录二维码（`--once`、`--big`、`--image`）|
 | `wa help` | 显示帮助信息 |
 
 ## 配合 AI 工具使用
@@ -140,7 +147,7 @@ curl http://127.0.0.1:8738/status
 | 接口 | 方法 | 说明 |
 |---|---|---|
 | `/status` | GET | 连接状态 |
-| `/qr` | GET | 二维码图片（PNG） |
+| `/qr` | GET | 二维码图片（PNG）；`?format=text` 输出终端二维码、`?format=raw` 输出原始字符串 |
 | `/send` | POST | 发送消息 — body: `{ phone, message }` |
 | `/contacts/search?q=` | GET | 搜索联系人 |
 | `/contacts` | GET | 列出所有联系人 |
@@ -156,6 +163,8 @@ curl http://127.0.0.1:8738/status
 | `WA_JSON` | `0` | 设为 `1` 启用 JSON 输出 |
 | `WA_DATA_DIR` | 安装目录 | 认证信息和缓存的存储位置 |
 | `WA_LOG_LEVEL` | `silent` | 日志级别（`debug`、`info`、`warn`、`error`） |
+| `WA_MAX_MSGS` | `2000` | 每个会话保留的消息数 |
+| `WA_CLIENT_NAME` | `wa-cli` | 已连接设备中显示的名称 |
 
 ## 工作原理
 

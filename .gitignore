@@ -5,3 +5,6 @@ contacts-cache.json
 server.log
 .server.pid
 .DS_Store
+
+.auth_backup_*/
+messages-cache.json

@@ -259,11 +259,201 @@ cmd_contacts() {
   " "$resp"
 }
 
-cmd_qr() {
+cmd_chats() {
+  local limit="${1:-25}"
   _ensure_running
   local resp
-  resp=$(_api_get /status)
-  local status
+  resp=$(_api_get "/chats?limit=${limit}")
+  [[ -z "$resp" ]] && { echo "❌ Cannot reach server" >&2; exit 1; }
+
+  if [[ "$JSON_MODE" == "1" ]]; then echo "$resp"; return; fi
+
+  node -e "
+    const d = JSON.parse(process.argv[1]);
+    const chats = d.chats || [];
+    if (!chats.length) {
+      console.log('No conversations cached yet. Run: wa status');
+      process.exit(0);
+    }
+    const fmt = ts => {
+      if (!ts) return '';
+      const dt = new Date(ts * 1000);
+      const now = new Date();
+      const opts = { timeZone: 'Asia/Hong_Kong', hour: '2-digit', minute: '2-digit', hour12: false };
+      const time = dt.toLocaleTimeString('en-GB', opts);
+      const sameDay = dt.toDateString() === now.toDateString();
+      if (sameDay) return time;
+      return dt.toLocaleDateString('en-CA', { timeZone: 'Asia/Hong_Kong', month: '2-digit', day: '2-digit' }) + ' ' + time;
+    };
+    const pad = (s, n) => {
+      // width-aware padding: CJK chars take two columns
+      let w = 0, out = '';
+      for (const ch of s) {
+        const cw = /[ᄀ-ᅟ⺀-꓏가-힣豈-﫿︰-﹯＀-｠￠-￦]/.test(ch) ? 2 : 1;
+        if (w + cw > n) { out += '…'; w += 1; break; }
+        out += ch; w += cw;
+      }
+      return out + ' '.repeat(Math.max(0, n - w));
+    };
+    console.log('Recent conversations (' + d.count + ' total, showing ' + chats.length + '):');
+    console.log('');
+    chats.forEach(c => {
+      const who = pad((c.isGroup ? '👥 ' : '') + c.name, 24);
+      const when = fmt(c.lastTs).padStart(11);
+      const prefix = c.lastFromMe ? 'me: ' : '';
+      const preview = (prefix + (c.lastText || '')).replace(/\s+/g, ' ').slice(0, 60);
+      console.log('  ' + when + '  ' + who + '  ' + preview);
+    });
+    console.log('');
+    console.log('Read one: wa read \"<name>\"   |   Send: wa send <phone> \"...\"');
+  " "$resp"
+}
+
+cmd_read() {
+  local target="${1:-}"
+  local limit="${2:-20}"
+  if [[ -z "$target" ]]; then
+    echo "Usage: wa read <name|phone> [count]" >&2
+    exit 1
+  fi
+  _ensure_running
+
+  local encoded resp
+  encoded=$(node -e "process.stdout.write(encodeURIComponent(process.argv[1]))" "$target")
+  if [[ "$target" =~ ^[0-9+][0-9\ -]*$ ]]; then
+    resp=$(_api_get "/messages?phone=${encoded}&limit=${limit}")
+  else
+    resp=$(_api_get "/messages?q=${encoded}&limit=${limit}")
+  fi
+
+  if [[ -z "$resp" ]]; then
+    echo "❌ No chat found for: $target  (try: wa chats)" >&2
+    exit 1
+  fi
+  if [[ "$JSON_MODE" == "1" ]]; then echo "$resp"; return; fi
+
+  node -e "
+    const d = JSON.parse(process.argv[1]);
+    if (d.error) { console.error(d.error); process.exit(1); }
+    const msgs = d.messages || [];
+    if (!msgs.length) { console.log('No messages cached for ' + (d.name || '')); process.exit(0); }
+    const fmt = ts => new Date(ts * 1000).toLocaleString('en-GB', {
+      timeZone: 'Asia/Hong_Kong', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hour12: false,
+    });
+    console.log('💬 ' + d.name + '  (' + d.count + ' cached, showing last ' + msgs.length + ')');
+    console.log('');
+    msgs.forEach(m => {
+      const who = m.fromMe ? 'me' : (m.name || d.name);
+      console.log('  [' + fmt(m.ts) + '] ' + who + ': ' + (m.text || '').replace(/\n/g, '\n' + ' '.repeat(6)));
+    });
+  " "$resp"
+}
+
+cmd_recent() {
+  local limit="${1:-20}"
+  _ensure_running
+  local resp
+  resp=$(_api_get "/messages?limit=${limit}")
+  [[ -z "$resp" ]] && { echo "❌ Cannot reach server" >&2; exit 1; }
+  if [[ "$JSON_MODE" == "1" ]]; then echo "$resp"; return; fi
+
+  node -e "
+    const d = JSON.parse(process.argv[1]);
+    const msgs = d.messages || [];
+    if (!msgs.length) { console.log('No messages cached yet.'); process.exit(0); }
+    const fmt = ts => new Date(ts * 1000).toLocaleString('en-GB', {
+      timeZone: 'Asia/Hong_Kong', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hour12: false,
+    });
+    console.log('Latest ' + msgs.length + ' messages (of ' + d.count + ' cached):');
+    console.log('');
+    msgs.forEach(m => {
+      const who = m.fromMe ? 'me → ' + m.chat : (m.chat || '');
+      console.log('  [' + fmt(m.ts) + '] ' + who + ': ' + (m.text || '').replace(/\s+/g, ' ').slice(0, 90));
+    });
+  " "$resp"
+}
+
+cmd_import() {
+  local f="${1:-}"
+  if [[ -z "$f" ]]; then
+    echo "Usage: wa import <msgstore.db|ChatStorage.sqlite|export.txt> [--dry-run]" >&2
+    exit 1
+  fi
+  shift
+  node "${WA_DIR}/import.mjs" "$f" "$@"
+}
+
+cmd_tui() {
+  _ensure_running
+  exec node "${WA_DIR}/tui.mjs" "$@"
+}
+
+cmd_history() {
+  local target="${1:-}"
+  local count="${2:-100}"
+  if [[ -z "$target" ]]; then
+    echo "Usage: wa history <name|phone> [count]" >&2
+    echo "  Asks WhatsApp for messages older than the oldest one cached." >&2
+    exit 1
+  fi
+  _ensure_running
+
+  local key="q"
+  [[ "$target" =~ ^[0-9+][0-9\ -]*$ ]] && key="phone"
+
+  echo "⏳ Requesting $count older messages for \"$target\"..."
+  local payload resp
+  payload=$(node -e "
+    const [key, target, count] = process.argv.slice(1);
+    process.stdout.write(JSON.stringify({ [key]: target, count: Number(count) }));
+  " "$key" "$target" "$count")
+  resp=$(curl -sf -X POST "${WA_URL}/history" -H 'Content-Type: application/json' -d "$payload" 2>/dev/null || true)
+
+  if [[ -z "$resp" ]]; then
+    echo "❌ Request failed — is WhatsApp connected? (wa status)" >&2
+    exit 1
+  fi
+  if [[ "$JSON_MODE" == "1" ]]; then echo "$resp"; return; fi
+
+  node -e "
+    const d = JSON.parse(process.argv[1]);
+    if (d.error) { console.error('❌ ' + d.error); process.exit(1); }
+    const fmt = ts => new Date(ts * 1000).toLocaleString('en-GB', { timeZone: 'Asia/Hong_Kong' });
+    console.log('');
+    console.log('💬 ' + d.name);
+    console.log('   messages: ' + d.before + ' → ' + d.after + '  (+' + d.added + ')');
+    console.log('   oldest:   ' + fmt(d.oldestBefore) + ' → ' + fmt(d.oldestAfter));
+    if (!d.added) {
+      console.log('');
+      console.log('   Nothing came back — WhatsApp may have no older messages for this chat,');
+      console.log('   or it never delivered them. Run again to retry.');
+    }
+  " "$resp"
+}
+
+cmd_qr() {
+  local mode="tui"       # tui | once | image
+  local size="small"     # small | big
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --image|-i)  mode="image" ;;
+      --once|-1)   mode="once" ;;
+      --big|-b)    size="big" ;;
+      --small|-s)  size="small" ;;
+      *) echo "Unknown option for 'wa qr': $1" >&2
+         echo "Usage: wa qr [--once] [--big] [--image]" >&2
+         exit 1 ;;
+    esac
+    shift
+  done
+
+  _ensure_running
+
+  local resp status
+  resp=$(_api_get /status) || { echo "❌ Cannot reach server" >&2; exit 1; }
   status=$(echo "$resp" | _json_field "o.status")
 
   if [[ "$status" == "connected" ]]; then
@@ -271,21 +461,150 @@ cmd_qr() {
     return
   fi
 
-  local qr_path
-  qr_path=$(echo "$resp" | _json_field "o.qrImagePath")
-
-  if [[ -n "$qr_path" && -f "$qr_path" ]]; then
-    echo "📱 QR code: $qr_path"
-    echo "   Scan with: WhatsApp → Settings → Linked Devices → Link a Device"
-    # macOS: auto-open image
-    if command -v open &>/dev/null; then
-      open "$qr_path" 2>/dev/null || true
-    # Linux: try xdg-open
-    elif command -v xdg-open &>/dev/null; then
-      xdg-open "$qr_path" 2>/dev/null || true
+  # ── Image mode: keep the old behaviour (open the PNG) ──
+  if [[ "$mode" == "image" ]]; then
+    local qr_path
+    qr_path=$(echo "$resp" | _json_field "o.qrImagePath")
+    if [[ -n "$qr_path" && -f "$qr_path" ]]; then
+      echo "📱 QR code: $qr_path"
+      echo "   Scan with: WhatsApp → Settings → Linked Devices → Link a Device"
+      if command -v open &>/dev/null; then
+        open "$qr_path" 2>/dev/null || true
+      elif command -v xdg-open &>/dev/null; then
+        xdg-open "$qr_path" 2>/dev/null || true
+      fi
+    else
+      echo "⏳ QR code not generated yet. Wait a moment and retry."
     fi
+    return
+  fi
+
+  local small_param=1
+  [[ "$size" == "big" ]] && small_param=0
+
+  _fetch_qr_text() {
+    curl -sf "${WA_URL}/qr?format=text&small=${small_param}" 2>/dev/null
+  }
+
+  # ── Once mode: print a single QR and exit ──
+  if [[ "$mode" == "once" ]]; then
+    local art
+    art=$(_fetch_qr_text || true)
+    if [[ -z "$art" ]]; then
+      echo "⏳ QR code not generated yet. Wait a moment and retry." >&2
+      exit 1
+    fi
+    printf '%s\n' "$art"
+    echo "📱 Scan with: WhatsApp → Settings → Linked Devices → Link a Device"
+    return
+  fi
+
+  # ── TUI mode: live QR, redraws on refresh, exits on login ──
+  local restore_cursor=0
+  if [[ -t 1 ]]; then
+    printf '\033[?25l'   # hide cursor
+    restore_cursor=1
+  fi
+  _qr_cleanup() {
+    [[ "$restore_cursor" == "1" ]] && printf '\033[?25h'
+    return 0
+  }
+  trap '_qr_cleanup; echo; echo "Cancelled — run \"wa qr\" again anytime."; exit 130' INT TERM
+
+  local last_version="" waited=0
+  while true; do
+    resp=$(_api_get /status || true)
+    status=$(echo "$resp" | _json_field "o.status" 2>/dev/null || true)
+
+    if [[ "$status" == "connected" ]]; then
+      [[ -t 1 ]] && printf '\033[H\033[2J'
+      _qr_cleanup
+      trap - INT TERM
+      echo "✅ WhatsApp connected! You can now run: wa send <phone> \"...\""
+      return
+    fi
+
+    local version
+    version=$(echo "$resp" | _json_field "o.qrVersion" 2>/dev/null || true)
+
+    if [[ -n "$version" && "$version" != "$last_version" ]]; then
+      local art
+      art=$(_fetch_qr_text || true)
+      if [[ -n "$art" ]]; then
+        last_version="$version"
+        waited=0
+        [[ -t 1 ]] && printf '\033[H\033[2J'
+        echo "📱  wa — link WhatsApp"
+        echo "    WhatsApp → Settings → Linked Devices → Link a Device"
+        echo
+        printf '%s\n' "$art"
+        echo "    QR #${version} · auto-refreshes · Ctrl-C to cancel"
+      fi
+    fi
+
+    if [[ -z "$last_version" ]]; then
+      # A saved-but-dead session reconnects forever and never yields a QR
+      if [[ "$(echo "$resp" | _json_field "o.staleSession" 2>/dev/null || true)" == "true" ]]; then
+        _qr_cleanup
+        trap - INT TERM
+        echo "❌ WhatsApp is refusing the saved session, so no QR is being issued." >&2
+        echo "   Run 'wa logout' to clear it, then 'wa qr' again." >&2
+        exit 1
+      fi
+      waited=$((waited + 1))
+      if [[ $waited -eq 1 ]]; then
+        echo "⏳ Waiting for WhatsApp to issue a QR code..."
+      fi
+      if [[ $waited -ge 45 ]]; then
+        _qr_cleanup
+        trap - INT TERM
+        echo "❌ No QR code after 45s. Check: tail ${WA_DIR}/server.log" >&2
+        exit 1
+      fi
+    fi
+
+    sleep 1
+  done
+}
+
+cmd_logout() {
+  local force=0
+  [[ "${1:-}" == "--force" || "${1:-}" == "-f" ]] && force=1
+
+  local auth_dir="${WA_DIR}/auth_info"
+  if [[ ! -d "$auth_dir" ]]; then
+    echo "No session to clear (already logged out)."
+    return 0
+  fi
+
+  if [[ $force -eq 0 ]]; then
+    echo "This unlinks WhatsApp and deletes the local session."
+    echo "You will need to scan a new QR code with 'wa qr'."
+    printf "Continue? [y/N] "
+    local ans
+    read -r ans
+    [[ "$ans" =~ ^[Yy]$ ]] || { echo "Cancelled."; return 1; }
+  fi
+
+  local was_running=0
+  if _is_running; then was_running=1; cmd_stop >/dev/null 2>&1 || true; fi
+
+  local backup="${WA_DIR}/.auth_backup_$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$backup"
+  mv "$auth_dir" "${backup}/auth_info"
+  # Keep the caches — a re-link does not always hand back the contact names we
+  # already learned, and deleting them throws that away for good.
+  for f in contacts-cache.json messages-cache.json; do
+    [[ -f "${WA_DIR}/$f" ]] && mv "${WA_DIR}/$f" "${backup}/$f"
+  done
+  echo "🔒 Session cleared (backup: ${backup##*/})"
+
+  if [[ $was_running -eq 1 ]]; then
+    _start_server
+    sleep 3
+    echo "Run 'wa qr' to link a new device."
   else
-    echo "⏳ QR code not generated yet. Wait a moment and retry."
+    echo "Run 'wa start' then 'wa qr' to link a new device."
   fi
 }
 
@@ -328,19 +647,33 @@ wa — WhatsApp CLI for humans and AI agents
 COMMANDS
   wa send <phone> <message>     Send a WhatsApp message
   wa send-stdin <phone>         Send message from stdin (multiline / special chars)
+  wa chats [count]              Recent conversations (newest first)
+  wa read <name|phone> [count]  Read a conversation
+  wa recent [count]             Latest messages across all chats
+  wa history <name|phone> [n]   Pull older messages from WhatsApp
+  wa tui                        Full-screen terminal client (SSH-friendly)
+  wa import <backup>            Import a phone backup (msgstore.db / ChatStorage.sqlite / .txt)
+  wa logout                     Unlink this device and clear the session
   wa search <name>              Search contacts by name or number
   wa contacts                   List all cached contacts
   wa status                     Show connection status
   wa start                      Start the bridge server (background daemon)
   wa stop                       Stop the bridge server
-  wa qr                         Open QR code for WhatsApp login
+  wa qr [--once|--big|--image]  Show login QR code right in the terminal
   wa help                       Show this help
 
 EXAMPLES
   wa send 85298765432 "Hey, are you free tomorrow?"
   echo "Line 1\nLine 2" | wa send-stdin 85298765432
+  wa chats
+  wa read "TY UK" 30
+  wa recent 15
   wa search "John"
   WA_JSON=1 wa contacts        # raw JSON output for scripts
+  wa qr                        # live QR in the terminal, exits once linked
+  wa qr --big                  # larger QR if your terminal font is small
+  wa qr --once                 # print one QR and exit (no live refresh)
+  wa qr --image                # open the PNG instead (old behaviour)
 
 ENVIRONMENT VARIABLES
   WA_PORT    Server port (default: 8738)
@@ -362,12 +695,19 @@ shift || true
 case "$cmd" in
   send)       cmd_send "$@" ;;
   send-stdin) cmd_send_stdin "${1:-}" ;;
+  chats)      cmd_chats "${1:-}" ;;
+  read)       cmd_read "${1:-}" "${2:-}" ;;
+  recent)     cmd_recent "${1:-}" ;;
+  history)    cmd_history "${1:-}" "${2:-}" ;;
+  tui|ui)     cmd_tui "$@" ;;
+  import)     cmd_import "$@" ;;
   search)     cmd_search "$@" ;;
   contacts)   cmd_contacts ;;
   status)     cmd_status ;;
-  qr)         cmd_qr ;;
+  qr)         cmd_qr "$@" ;;
   start)      cmd_start ;;
   stop)       cmd_stop ;;
+  logout)     cmd_logout "${1:-}" ;;
   help|--help|-h) cmd_help ;;
   *)
     echo "Unknown command: $cmd" >&2

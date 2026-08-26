@@ -31,7 +31,7 @@ git clone https://github.com/tatlivingdev/wa-cli.git
 cd wa-cli
 ./install.sh        # 安裝相依套件 + 把 wa 加到 PATH
 
-wa qr               # 打開 QR code，用手機 WhatsApp 掃
+wa qr               # 直接喺 terminal 顯示 QR code，用手機 WhatsApp 掃
 wa send 85298765432 "來自終端的問候！"
 ```
 
@@ -84,12 +84,19 @@ wa search "陳大文"
 |---|---|
 | `wa send <電話> <訊息>` | 發送文字訊息 |
 | `wa send-stdin <電話>` | 從 stdin 讀取訊息發送（支援多行） |
+| `wa chats [數量]` | 最近的對話列表（最新排前）|
+| `wa read <姓名\|電話> [數量]` | 讀取單一對話 |
+| `wa recent [數量]` | 所有對話中最新的訊息 |
+| `wa history <姓名\|電話> [數量]` | 向 WhatsApp 索取更舊的訊息 |
+| `wa tui` | 全螢幕終端機介面（可透過 SSH 遠端使用）|
+| `wa import <備份>` | 匯入手機備份（`msgstore.db`、`ChatStorage.sqlite`、匯出的 `.txt`）|
 | `wa search <姓名>` | 依姓名或號碼搜尋聯絡人 |
 | `wa contacts` | 列出所有快取的聯絡人 |
 | `wa status` | 查看連線狀態 |
 | `wa start` | 手動啟動背景服務 |
 | `wa stop` | 停止背景服務 |
-| `wa qr` | 顯示登入 QR code |
+| `wa logout` | 解除本機連結並清除 session |
+| `wa qr` | 喺 terminal 即時顯示登入 QR code（`--once`、`--big`、`--image`）|
 | `wa help` | 顯示說明 |
 
 ## 配合 AI 工具使用
@@ -140,7 +147,7 @@ curl http://127.0.0.1:8738/status
 | 端點 | 方法 | 說明 |
 |---|---|---|
 | `/status` | GET | 連線狀態 |
-| `/qr` | GET | QR code 圖片（PNG） |
+| `/qr` | GET | QR code 圖片（PNG）；`?format=text` 出 terminal QR、`?format=raw` 出原始字串 |
 | `/send` | POST | 發送訊息 — body: `{ phone, message }` |
 | `/contacts/search?q=` | GET | 搜尋聯絡人 |
 | `/contacts` | GET | 列出所有聯絡人 |
@@ -156,6 +163,8 @@ curl http://127.0.0.1:8738/status
 | `WA_JSON` | `0` | 設為 `1` 啟用 JSON 輸出 |
 | `WA_DATA_DIR` | 安裝目錄 | 認證資訊和快取的儲存位置 |
 | `WA_LOG_LEVEL` | `silent` | 日誌等級（`debug`、`info`、`warn`、`error`） |
+| `WA_MAX_MSGS` | `2000` | 每個對話保留的訊息數 |
+| `WA_CLIENT_NAME` | `wa-cli` | 已連結裝置中顯示的名稱 |
 
 ## 運作原理
 

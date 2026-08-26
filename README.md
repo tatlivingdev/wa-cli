@@ -31,7 +31,7 @@ git clone https://github.com/tatlivingdev/wa-cli.git
 cd wa-cli
 ./install.sh        # installs deps + adds `wa` to your PATH
 
-wa qr               # opens the QR code — scan it with your phone
+wa qr               # QR code right in your terminal — scan it with your phone
 wa send 14155551234 "Hello from the terminal!"
 ```
 
@@ -84,12 +84,19 @@ wa search "Alice"
 |---|---|
 | `wa send <phone> <msg>` | Send a text message |
 | `wa send-stdin <phone>` | Send a message from stdin |
+| `wa chats [count]` | Recent conversations, newest first |
+| `wa read <name\|phone> [n]` | Read one conversation |
+| `wa recent [count]` | Latest messages across every chat |
+| `wa history <name\|phone> [n]` | Ask WhatsApp for older messages |
+| `wa tui` | Full-screen terminal client (works over SSH) |
+| `wa import <backup>` | Import a phone backup (`msgstore.db`, `ChatStorage.sqlite`, exported `.txt`) |
 | `wa search <name>` | Search contacts by name or number |
 | `wa contacts` | List all cached contacts |
 | `wa status` | Show connection status |
 | `wa start` | Start the background server |
 | `wa stop` | Stop the background server |
-| `wa qr` | Show QR code for login |
+| `wa logout` | Unlink this device and clear the session |
+| `wa qr` | Live QR code in the terminal (`--once`, `--big`, `--image`) |
 | `wa help` | Print usage help |
 
 ## Using with AI Agents
@@ -140,10 +147,14 @@ curl http://127.0.0.1:8738/status
 | Endpoint | Method | Description |
 |---|---|---|
 | `/status` | GET | Connection status |
-| `/qr` | GET | QR code as PNG image |
+| `/qr` | GET | QR code as PNG — `?format=text` for a terminal QR, `?format=raw` for the payload |
 | `/send` | POST | Send a message — body: `{ phone, message }` |
 | `/contacts/search?q=` | GET | Search contacts by name |
 | `/contacts` | GET | List all cached contacts |
+| `/chats` | GET | Recent conversations — `?limit=` `?q=` |
+| `/messages` | GET | Messages — `?jid=`\|`?phone=`\|`?q=` `&limit=` |
+| `/history` | POST | Pull older messages — body: `{ jid\|phone\|q, count }` |
+| `/resync` | POST | Re-sync contacts and group names |
 
 ## Configuration
 
@@ -156,6 +167,8 @@ Everything works out of the box. These environment variables are available if yo
 | `WA_JSON` | `0` | Set `1` for JSON output in CLI |
 | `WA_DATA_DIR` | install dir | Storage location for auth & contacts cache |
 | `WA_LOG_LEVEL` | `silent` | Log verbosity (`debug`, `info`, `warn`, `error`) |
+| `WA_MAX_MSGS` | `2000` | Messages kept per chat |
+| `WA_CLIENT_NAME` | `wa-cli` | Device name shown in Linked Devices |
 
 ## Architecture
 
