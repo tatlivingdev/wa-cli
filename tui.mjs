@@ -1,28 +1,25 @@
 #!/usr/bin/env node
 //
-// tui.mjs — a full-screen WhatsApp client for the terminal.
+// tui.mjs — a fast full-screen WhatsApp reader for the terminal.
 //
-// Talks to the same local bridge the `wa` commands use, so it works fine over
-// SSH: chat list on the left, conversation on the right, no mouse needed.
+// One pane at a time (chat list, then the conversation), so every row gets the
+// full width and there is half as much to lay out. Three things keep it quick:
+// only changed rows are written, wrapped text is cached until something moves,
+// and the refresh loop polls a 40-byte counter instead of refetching anything.
 
-const URL_BASE = process.env.WA_URL || `http://127.0.0.1:${process.env.WA_PORT || 8738}`;
+const BASE = process.env.WA_URL || `http://127.0.0.1:${process.env.WA_PORT || 8738}`;
 const TZ = 'Asia/Hong_Kong';
-
-// ── Terminal plumbing ───────────────────────────────────
+const POLL_MS = Number(process.env.WA_TUI_POLL || 2000);
 
 const out = process.stdout;
-const esc = (s) => out.write(`\x1b[${s}`);
 const ALT_ON = '\x1b[?1049h', ALT_OFF = '\x1b[?1049l';
 const HIDE = '\x1b[?25l', SHOW = '\x1b[?25h';
+const R = '\x1b[0m';
+const DIM = '\x1b[90m', BOLD = '\x1b[1m', INV = '\x1b[7m';
+const GRN = '\x1b[32m', CYN = '\x1b[36m', YEL = '\x1b[33m';
 
-const C = {
-  reset: '\x1b[0m', dim: '\x1b[2m', bold: '\x1b[1m',
-  green: '\x1b[32m', cyan: '\x1b[36m', yellow: '\x1b[33m',
-  grey: '\x1b[90m', invert: '\x1b[7m', blue: '\x1b[34m',
-};
+// ── Width ───────────────────────────────────────────────
 
-// East Asian wide characters occupy two columns; every layout calculation here
-// works in columns, not code points, or the panes drift apart.
 function charWidth(cp) {
   if (cp === 0x200d || (cp >= 0xfe00 && cp <= 0xfe0f)) return 0;
   return (cp >= 0x1100 && (
@@ -34,23 +31,41 @@ function charWidth(cp) {
     (cp >= 0x20000 && cp <= 0x3fffd)
   )) ? 2 : 1;
 }
-const width = (s) => [...s].reduce((n, ch) => n + charWidth(ch.codePointAt(0)), 0);
+
+// Chat names and senders are measured over and over; memoise the short ones.
+const widthMemo = new Map();
+function width(s) {
+  if (s.length > 64) return raw(s);
+  const hit = widthMemo.get(s);
+  if (hit !== undefined) return hit;
+  const w = raw(s);
+  if (widthMemo.size > 4000) widthMemo.clear();
+  widthMemo.set(s, w);
+  return w;
+}
+function raw(s) {
+  let w = 0;
+  for (const ch of s) w += charWidth(ch.codePointAt(0));
+  return w;
+}
 
 function clip(s, max) {
+  if (max <= 0) return '';
+  if (s.length <= max && width(s) <= max) return s;
   let w = 0, o = '';
   for (const ch of s) {
     const cw = charWidth(ch.codePointAt(0));
-    if (w + cw > max) return o + '…';
+    if (w + cw > max - 1) return o + '…';
     o += ch; w += cw;
   }
   return o;
 }
-const pad = (s, w) => s + ' '.repeat(Math.max(0, w - width(s)));
+const padTo = (s, w) => s + ' '.repeat(Math.max(0, w - width(s)));
 
-// Wrap on width, not length, and keep explicit newlines.
 function wrap(text, max) {
   const lines = [];
   for (const para of String(text).split('\n')) {
+    if (width(para) <= max) { lines.push(para); continue; }
     let cur = '', w = 0;
     for (const ch of para) {
       const cw = charWidth(ch.codePointAt(0));
@@ -62,210 +77,236 @@ function wrap(text, max) {
   return lines;
 }
 
-// ── Data ────────────────────────────────────────────────
+// ── State ───────────────────────────────────────────────
 
 const api = async (path, opts) => {
-  const r = await fetch(URL_BASE + path, opts);
-  if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
+  const r = await fetch(BASE + path, opts);
+  if (!r.ok) throw new Error(`${r.status}`);
   return r.json();
 };
 
-const state = {
-  chats: [], filtered: [], sel: 0, top: 0,
-  open: null, msgs: [], msgScroll: 0,
-  focus: 'chats',          // chats | messages | search | compose
+const S = {
+  view: 'list',              // list | chat
+  mode: null,                // null | search | compose
+  chats: [], shown: [], sel: 0, top: 0,
+  chat: null, msgs: [], scroll: 0,
   query: '', draft: '',
-  status: 'connecting', err: '', flash: '',
+  status: '?', rev: -1, note: '',
   rows: out.rows || 24, cols: out.columns || 80,
 };
 
-const listW = () => Math.max(22, Math.min(38, Math.floor(state.cols * 0.32)));
-
 function applyFilter() {
-  const q = state.query.toLowerCase();
-  state.filtered = q
-    ? state.chats.filter((c) => c.name.toLowerCase().includes(q) || c.phone.includes(q))
-    : state.chats;
-  if (state.sel >= state.filtered.length) state.sel = Math.max(0, state.filtered.length - 1);
+  const q = S.query.toLowerCase();
+  S.shown = q ? S.chats.filter((c) => c.name.toLowerCase().includes(q) || c.phone.includes(q)) : S.chats;
+  if (S.sel >= S.shown.length) S.sel = Math.max(0, S.shown.length - 1);
 }
 
 async function loadChats() {
-  try {
-    const d = await api('/chats?limit=1000');
-    state.chats = d.chats || [];
-    applyFilter();
-    state.err = '';
-  } catch (e) { state.err = e.message; }
+  const d = await api('/chats?limit=2000');
+  S.chats = d.chats || [];
+  applyFilter();
 }
 
-async function loadStatus() {
-  try { state.status = (await api('/status')).status; }
-  catch { state.status = 'offline'; }
+async function loadMsgs() {
+  if (!S.chat) return;
+  const d = await api(`/messages?jid=${encodeURIComponent(S.chat.jid)}&limit=500`);
+  S.msgs = d.messages || [];
+  flowCache.key = '';
 }
 
-async function openChat(chat) {
-  if (!chat) return;
-  state.open = chat;
-  try {
-    const d = await api(`/messages?jid=${encodeURIComponent(chat.jid)}&limit=400`);
-    state.msgs = d.messages || [];
-    state.msgScroll = 0;
-  } catch (e) { state.err = e.message; state.msgs = []; }
+// ── Layout ──────────────────────────────────────────────
+
+const two = (n) => String(n).padStart(2, '0');
+function hhmm(ts) {
+  const d = new Date(ts * 1000).toLocaleString('en-GB', { timeZone: TZ, hour: '2-digit', minute: '2-digit', hour12: false });
+  return d;
+}
+function dmy(ts) {
+  return new Date(ts * 1000).toLocaleDateString('en-GB', { timeZone: TZ });
+}
+const todayKey = () => dmy(Date.now() / 1000);
+function stamp(ts) {
+  return dmy(ts) === todayKey() ? hhmm(ts) : dmy(ts).slice(0, 5);
 }
 
-// ── Rendering ───────────────────────────────────────────
-
-const time = (ts) => new Date(ts * 1000).toLocaleTimeString('en-GB',
-  { timeZone: TZ, hour: '2-digit', minute: '2-digit', hour12: false });
-const day = (ts) => new Date(ts * 1000).toLocaleDateString('en-GB',
-  { timeZone: TZ, day: '2-digit', month: '2-digit' });
-const stamp = (ts) => {
-  const now = Date.now() / 1000;
-  return now - ts < 86400 ? time(ts) : day(ts);
-};
-
-function render() {
-  const { rows, cols } = state;
-  const lw = listW(), rw = cols - lw - 1;
-  const bodyRows = rows - 2;                      // header + footer
+// The conversation is only re-wrapped when the chat, its length or the terminal
+// width actually changes — not on every keypress.
+const flowCache = { key: '', lines: [] };
+function flow() {
+  const key = `${S.chat?.jid}:${S.msgs.length}:${S.cols}`;
+  if (flowCache.key === key) return flowCache.lines;
+  const w = S.cols - 2;
   const lines = [];
-
-  // Header
-  const dot = state.status === 'connected' ? `${C.green}●` : `${C.yellow}●`;
-  const title = ` ${dot}${C.reset}${C.bold} WhatsApp${C.reset}${C.grey} · ${state.chats.length} chats`;
-  const right = state.open ? clip(state.open.name, Math.max(0, cols - width(title) - 3)) : '';
-  lines.push(pad(title + (right ? `${C.grey} · ${C.reset}${C.cyan}${right}` : ''), cols + 60) + C.reset);
-
-  // Chat list rows
-  if (state.sel < state.top) state.top = state.sel;
-  if (state.sel >= state.top + bodyRows) state.top = state.sel - bodyRows + 1;
-  const listRows = [];
-  for (let i = 0; i < bodyRows; i++) {
-    const c = state.filtered[state.top + i];
-    if (!c) {
-      // An empty pane after a search reads as a broken screen — say so once.
-      const empty = !state.filtered.length && state.query && i === 1;
-      listRows.push(empty ? pad(`${C.grey} no chat matches${C.reset}`, lw + 9) : ' '.repeat(lw));
-      continue;
-    }
-    const on = state.top + i === state.sel;
-    const ts = stamp(c.lastTs);
-    const nameW = lw - width(ts) - 3;
-    const name = clip((c.isGroup ? '👥 ' : '') + (c.name || c.phone), nameW);
-    // Lay the row out in plain text first — padding has to be measured before
-    // any colour codes go in, or the two panes stop lining up.
-    const plain = ` ${pad(name, nameW)} ${ts} `;
-    listRows.push(on
-      ? `${C.invert}${pad(plain, lw)}${C.reset}`
-      : ` ${pad(name, nameW)} ${C.grey}${ts}${C.reset} `);
-  }
-
-  // Message pane
-  const paneW = rw - 2;
-  const flow = [];
   let lastDay = '';
-  for (const m of state.msgs) {
-    const d = new Date(m.ts * 1000).toLocaleDateString('en-GB', { timeZone: TZ });
+  for (const m of S.msgs) {
+    const d = dmy(m.ts);
     if (d !== lastDay) {
       lastDay = d;
-      flow.push(`${C.grey}  ── ${d} ──${C.reset}`);
+      const bar = '─'.repeat(Math.max(0, Math.floor((w - width(d) - 2) / 2)));
+      lines.push(`${DIM}${bar} ${d} ${bar}${R}`);
     }
-    const who = m.fromMe ? 'me' : (m.name || m.sender?.split('@')[0] || '');
-    const head = `${C.grey}${time(m.ts)}${C.reset} ${m.fromMe ? C.green : C.cyan}${clip(who, 18)}${C.reset}`;
-    const body = wrap(m.text || '', paneW - 2);
-    flow.push(head);
-    for (const b of body) flow.push('  ' + b);
+    const who = m.fromMe ? 'me' : clip(m.name || m.sender?.split('@')[0] || '', 16);
+    const head = `${DIM}${hhmm(m.ts)}${R} ${m.fromMe ? GRN : CYN}${who}${R}`;
+    const body = wrap(m.text || '', w - 8);
+    lines.push(head);
+    for (const b of body) lines.push('       ' + b);
   }
-  // Conversations read bottom-up: the newest line sits on the last row, and a
-  // short chat leaves the blank space above it rather than below.
-  const maxScroll = Math.max(0, flow.length - bodyRows);
-  const off = Math.max(0, maxScroll - state.msgScroll);
-  const blanks = Math.max(0, bodyRows - flow.length);
-  const msgRows = [];
-  for (let i = 0; i < bodyRows; i++) {
-    msgRows.push(i < blanks ? '' : flow[off + i - blanks] ?? '');
+  flowCache.key = key;
+  flowCache.lines = lines;
+  return lines;
+}
+
+function build() {
+  const { rows, cols } = S;
+  const body = rows - 2;
+  const lines = [];
+
+  const dot = S.status === 'connected' ? `${GRN}●${R}` : `${YEL}●${R}`;
+  if (S.view === 'list') {
+    const head = ` ${dot} ${BOLD}WhatsApp${R} ${DIM}${S.shown.length}${S.query ? `/${S.chats.length}` : ''} chats${R}`;
+    lines.push(head);
+
+    if (S.sel < S.top) S.top = S.sel;
+    if (S.sel >= S.top + body) S.top = S.sel - body + 1;
+
+    for (let i = 0; i < body; i++) {
+      const c = S.shown[S.top + i];
+      if (!c) {
+        lines.push(!S.shown.length && S.query && i === 0 ? `  ${DIM}no chat matches "${S.query}"${R}` : '');
+        continue;
+      }
+      const on = S.top + i === S.sel;
+      const ts = stamp(c.lastTs);
+      const nameW = Math.min(26, Math.max(12, Math.floor(cols * 0.24)));
+      const name = clip((c.isGroup ? '👥 ' : '') + (c.name || c.phone), nameW);
+      const prevW = cols - nameW - width(ts) - 6;
+      const prev = clip((c.lastFromMe ? 'me: ' : '') + (c.lastText || '').replace(/\n/g, ' '), Math.max(0, prevW));
+      if (on) {
+        lines.push(`${INV}${padTo(` ${ts}  ${padTo(name, nameW)} ${prev}`, cols)}${R}`);
+      } else {
+        lines.push(` ${DIM}${ts}${R}  ${padTo(name, nameW)} ${DIM}${prev}${R}`);
+      }
+    }
+  } else {
+    const n = S.msgs.length;
+    lines.push(` ${dot} ${BOLD}${clip(S.chat?.name || '', Math.max(10, cols - 24))}${R} ${DIM}${n} msgs${R}`);
+    const f = flow();
+    const maxScroll = Math.max(0, f.length - body);
+    S.scroll = Math.min(S.scroll, maxScroll);
+    const off = maxScroll - S.scroll;
+    const blanks = Math.max(0, body - f.length);
+    for (let i = 0; i < body; i++) {
+      lines.push(i < blanks ? '' : (f[off + i - blanks] ?? ''));
+    }
   }
 
-  for (let i = 0; i < bodyRows; i++) {
-    const sep = state.focus === 'messages' ? `${C.blue}│${C.reset}` : `${C.grey}│${C.reset}`;
-    lines.push(listRows[i] + sep + ' ' + clip(msgRows[i], paneW));
+  let foot;
+  if (S.mode === 'search') foot = `${YEL} /${S.query}${R}${DIM}   Enter keep · Esc clear${R}`;
+  else if (S.mode === 'compose') foot = `${GRN} > ${S.draft}${R}${DIM}   Enter send · Esc cancel${R}`;
+  else if (S.note) foot = ` ${S.note}`;
+  else if (S.view === 'list') foot = `${DIM} ↑↓ move · Enter open · / search · r refresh · q quit${R}`;
+  else foot = `${DIM} ↑↓ scroll · PgUp/PgDn · g/G · i reply · Esc back · q quit${R}`;
+  lines.push(foot);
+  return lines;
+}
+
+// ── Diff renderer ───────────────────────────────────────
+
+let prev = [];
+let dirty = false;
+
+function paint(full = false) {
+  const lines = build();
+  const buf = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!full && prev[i] === lines[i]) continue;
+    buf.push(`\x1b[${i + 1};1H${lines[i]}\x1b[K`);
   }
+  if (buf.length) out.write(buf.join(''));
+  prev = lines;
+}
 
-  // Footer
-  let footer;
-  if (state.focus === 'search') footer = `${C.yellow} /${state.query}${C.reset}${C.grey}  (Enter accept · Esc clear)`;
-  else if (state.focus === 'compose') footer = `${C.green} > ${state.draft}${C.reset}${C.grey}  (Enter send · Esc cancel)`;
-  else if (state.err) footer = `${C.yellow} ⚠ ${state.err}${C.reset}`;
-  else if (state.flash) footer = `${C.green} ${state.flash}${C.reset}`;
-  else footer = `${C.grey} ↑↓/jk move · Enter open · Tab pane · / search · i reply · r refresh · q quit`;
-  lines.push(clip(footer, cols) + C.reset);
-
-  esc('H');
-  out.write(lines.map((l) => l + '\x1b[K').join('\n'));
-  esc('J');
+function schedule() {
+  if (dirty) return;
+  dirty = true;
+  setImmediate(() => { dirty = false; paint(); });
 }
 
 // ── Input ───────────────────────────────────────────────
 
-function move(delta) {
-  if (state.focus === 'messages') {
-    state.msgScroll = Math.max(0, state.msgScroll - delta);
-    return;
+function scrollBy(d) {
+  if (S.view === 'list') {
+    S.sel = Math.min(Math.max(0, S.sel + d), Math.max(0, S.shown.length - 1));
+  } else {
+    S.scroll = Math.max(0, S.scroll - d);
   }
-  state.sel = Math.min(Math.max(0, state.sel + delta), Math.max(0, state.filtered.length - 1));
 }
 
-async function onKey(key) {
-  const f = state.focus;
+async function openSel() {
+  const c = S.shown[S.sel];
+  if (!c) return;
+  S.chat = c; S.msgs = []; S.scroll = 0; S.view = 'chat';
+  flowCache.key = '';
+  paint(true);
+  try { await loadMsgs(); } catch (e) { S.note = `${YEL}⚠ ${e.message}${R}`; }
+  paint(true);
+}
 
-  if (f === 'search') {
-    if (key === '\r' || key === '\n') { state.focus = 'chats'; }
-    else if (key === '\x1b') { state.query = ''; applyFilter(); state.focus = 'chats'; }
-    else if (key === '\x7f') { state.query = state.query.slice(0, -1); applyFilter(); }
-    else if (key >= ' ') { state.query += key; applyFilter(); }
+async function send() {
+  const text = S.draft.trim();
+  S.draft = ''; S.mode = null;
+  if (!text || !S.chat) return;
+  try {
+    await api('/send', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jid: S.chat.jid, message: text }),
+    });
+    S.note = `${GRN}✓ sent${R}`;
+    setTimeout(() => { S.note = ''; schedule(); }, 1500).unref?.();
+    await loadMsgs();
+    S.scroll = 0;
+  } catch (e) {
+    S.note = `${YEL}⚠ send failed: ${e.message}${R}`;
+  }
+}
+
+async function onKey(k) {
+  if (S.mode === 'search') {
+    if (k === '\r' || k === '\n') S.mode = null;
+    else if (k === '\x1b') { S.query = ''; applyFilter(); S.mode = null; }
+    else if (k === '\x7f') { S.query = S.query.slice(0, -1); applyFilter(); }
+    else if (k >= ' ') { S.query += k; applyFilter(); S.sel = 0; S.top = 0; }
+    return;
+  }
+  if (S.mode === 'compose') {
+    if (k === '\r' || k === '\n') return send();
+    if (k === '\x1b') { S.draft = ''; S.mode = null; return; }
+    if (k === '\x7f') S.draft = S.draft.slice(0, -1);
+    else if (k >= ' ') S.draft += k;
     return;
   }
 
-  if (f === 'compose') {
-    if (key === '\r' || key === '\n') {
-      const text = state.draft.trim();
-      state.draft = ''; state.focus = 'messages';
-      if (text && state.open) {
-        try {
-          await api('/send', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ jid: state.open.jid, message: text }),
-          });
-          state.flash = '✓ sent';
-          setTimeout(() => { state.flash = ''; }, 2000).unref?.();
-          await openChat(state.open);
-        } catch (e) { state.err = e.message; }
-      }
-    } else if (key === '\x1b') { state.draft = ''; state.focus = 'messages'; }
-    else if (key === '\x7f') state.draft = state.draft.slice(0, -1);
-    else if (key >= ' ') state.draft += key;
-    return;
-  }
-
-  switch (key) {
+  const page = S.rows - 4;
+  switch (k) {
     case 'q': case '\x03': return quit();
-    case 'j': case '\x1b[B': move(1); break;
-    case 'k': case '\x1b[A': move(-1); break;
-    case '\x1b[6~': move(10); break;
-    case '\x1b[5~': move(-10); break;
-    case 'g': state.focus === 'messages' ? (state.msgScroll = 1e9) : (state.sel = 0); break;
-    case 'G': state.focus === 'messages' ? (state.msgScroll = 0) : (state.sel = state.filtered.length - 1); break;
-    case '\t': state.focus = state.focus === 'chats' ? 'messages' : 'chats'; break;
-    case '\x1b[D': case 'h': state.focus = 'chats'; break;
-    case '\x1b[C': case 'l': if (state.open) state.focus = 'messages'; break;
-    case '\r': case '\n':
-      await openChat(state.filtered[state.sel]);
-      state.focus = 'messages';
+    case 'j': case '\x1b[B': scrollBy(1); break;
+    case 'k': case '\x1b[A': scrollBy(-1); break;
+    case '\x1b[6~': case ' ': scrollBy(page); break;
+    case '\x1b[5~': scrollBy(-page); break;
+    case 'g': S.view === 'list' ? (S.sel = 0) : (S.scroll = 1e9); break;
+    case 'G': S.view === 'list' ? (S.sel = S.shown.length - 1) : (S.scroll = 0); break;
+    case '\r': case '\n': case 'l': case '\x1b[C':
+      if (S.view === 'list') return openSel();
       break;
-    case '/': state.focus = 'search'; state.query = ''; applyFilter(); break;
-    case 'i': if (state.open) { state.focus = 'compose'; state.draft = ''; } break;
-    case 'r': await loadChats(); if (state.open) await openChat(state.open); break;
-    case '\x1b': state.query = ''; applyFilter(); state.focus = 'chats'; break;
+    case '\x1b': case 'h': case '\x1b[D':
+      if (S.view === 'chat') { S.view = 'list'; paint(true); return; }
+      if (S.query) { S.query = ''; applyFilter(); }
+      break;
+    case '/': if (S.view === 'list') { S.mode = 'search'; S.query = ''; applyFilter(); } break;
+    case 'i': if (S.view === 'chat') { S.mode = 'compose'; S.draft = ''; } break;
+    case 'r':
+      try { await loadChats(); if (S.view === 'chat') await loadMsgs(); } catch {}
+      break;
   }
 }
 
@@ -277,10 +318,8 @@ function quit() {
 
 // ── Boot ────────────────────────────────────────────────
 
-try {
-  await api('/status');
-} catch {
-  console.error(`❌ Bridge not reachable at ${URL_BASE} — run: wa start`);
+try { await api('/version'); } catch {
+  console.error(`❌ Bridge not reachable at ${BASE} — run: wa start`);
   process.exit(1);
 }
 
@@ -290,23 +329,32 @@ process.stdin.resume();
 process.stdin.setEncoding('utf8');
 process.on('SIGINT', quit);
 process.on('SIGTERM', quit);
-out.on('resize', () => { state.rows = out.rows; state.cols = out.columns; render(); });
+out.on('resize', () => {
+  S.rows = out.rows; S.cols = out.columns;
+  flowCache.key = '';
+  out.write('\x1b[2J');
+  paint(true);
+});
 
 process.stdin.on('data', async (chunk) => {
-  // A pasted burst arrives as one chunk; escape sequences must stay intact.
-  const keys = chunk.startsWith('\x1b') ? [chunk] : [...chunk];
-  for (const k of keys) await onKey(k);
-  render();
+  for (const k of (chunk.startsWith('\x1b') && chunk.length > 1 ? [chunk] : [...chunk])) {
+    await onKey(k);
+  }
+  schedule();
 });
 
 await loadChats();
-await loadStatus();
-if (state.filtered.length) await openChat(state.filtered[0]);
-render();
+paint(true);
 
+// Poll the counter, not the data: a quiet second costs 40 bytes and no redraw.
 setInterval(async () => {
-  await loadStatus();
-  await loadChats();
-  if (state.open && state.focus !== 'compose') await openChat(state.open);
-  render();
-}, 5000).unref?.();
+  try {
+    const v = await api('/version');
+    S.status = v.status;
+    if (v.v === S.rev) return schedule();
+    S.rev = v.v;
+    await loadChats();
+    if (S.view === 'chat' && S.mode !== 'compose') await loadMsgs();
+    schedule();
+  } catch { S.status = 'offline'; schedule(); }
+}, POLL_MS).unref?.();

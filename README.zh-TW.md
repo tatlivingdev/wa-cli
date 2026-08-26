@@ -88,7 +88,7 @@ wa search "陳大文"
 | `wa read <姓名\|電話> [數量]` | 讀取單一對話 |
 | `wa recent [數量]` | 所有對話中最新的訊息 |
 | `wa history <姓名\|電話> [數量]` | 向 WhatsApp 索取更舊的訊息 |
-| `wa tui` | 全螢幕終端機介面（可透過 SSH 遠端使用）|
+| `wa tui` | 全螢幕閱讀介面：對話列表 → 對話內容（可透過 SSH 遠端使用）|
 | `wa import <備份>` | 匯入手機備份（`msgstore.db`、`ChatStorage.sqlite`、匯出的 `.txt`）|
 | `wa search <姓名>` | 依姓名或號碼搜尋聯絡人 |
 | `wa contacts` | 列出所有快取的聯絡人 |

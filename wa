@@ -651,7 +651,7 @@ COMMANDS
   wa read <name|phone> [count]  Read a conversation
   wa recent [count]             Latest messages across all chats
   wa history <name|phone> [n]   Pull older messages from WhatsApp
-  wa tui                        Full-screen terminal client (SSH-friendly)
+  wa tui                        Full-screen reader — chat list, then conversation
   wa import <backup>            Import a phone backup (msgstore.db / ChatStorage.sqlite / .txt)
   wa logout                     Unlink this device and clear the session
   wa search <name>              Search contacts by name or number

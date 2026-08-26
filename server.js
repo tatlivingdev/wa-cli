@@ -42,6 +42,9 @@ let qrTerminalSmall = null;  // half-block (compact) QR for terminal
 let qrVersion = 0;           // bumps every time WhatsApp issues a new QR
 let contactsCache = {};
 let messagesCache = {}; // jid -> [{ id, fromMe, ts, sender, text, type }]
+// Bumped on every stored message so clients can poll a few bytes instead of
+// refetching the whole chat list to find out nothing changed.
+let revision = 0;
 let historySyncDone = false;
 let reconnectDelay = 3000; // grows on repeated failures so we stop hammering
 // A saved session that WhatsApp no longer honours reconnects forever without
@@ -153,6 +156,7 @@ function storeMessage(msg) {
 
   const list = (messagesCache[jid] ||= []);
   if (list.some((m) => m.id === entry.id)) return false;
+  revision++;
   list.push(entry);
   list.sort((a, b) => a.ts - b.ts);
   if (list.length > MAX_MSGS_PER_CHAT) {
@@ -182,7 +186,7 @@ function chatSummaries() {
         count: list.length,
         lastTs: last?.ts || 0,
         lastFromMe: !!last?.fromMe,
-        lastText: last?.text || '',
+        lastText: (last?.text || '').slice(0, 120),
       };
     })
     .sort((a, b) => b.lastTs - a.lastTs);
@@ -450,6 +454,15 @@ const server = createServer(async (req, res) => {
   const url = new URL(req.url, `http://${HOST}:${PORT}`);
 
   try {
+    // GET /version — a few bytes clients can poll to see if anything moved
+    if (req.method === 'GET' && url.pathname === '/version') {
+      return json(res, 200, {
+        v: revision,
+        status: connectionState,
+        chats: Object.keys(messagesCache).length,
+      });
+    }
+
     // GET /status
     if (req.method === 'GET' && url.pathname === '/status') {
       return json(res, 200, {
@@ -667,6 +680,7 @@ const server = createServer(async (req, res) => {
       error: 'Not found',
       endpoints: {
         'GET  /status': 'Connection status',
+        'GET  /version': 'Cheap change counter for polling clients',
         'GET  /qr': 'QR code image (PNG) — ?format=text for terminal QR, ?format=raw for the payload',
         'POST /send': 'Send message — body: { phone, message }',
         'GET  /contacts/search?q=': 'Search contacts by name',

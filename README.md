@@ -88,7 +88,7 @@ wa search "Alice"
 | `wa read <name\|phone> [n]` | Read one conversation |
 | `wa recent [count]` | Latest messages across every chat |
 | `wa history <name\|phone> [n]` | Ask WhatsApp for older messages |
-| `wa tui` | Full-screen terminal client (works over SSH) |
+| `wa tui` | Full-screen reader — chat list, then conversation (works over SSH) |
 | `wa import <backup>` | Import a phone backup (`msgstore.db`, `ChatStorage.sqlite`, exported `.txt`) |
 | `wa search <name>` | Search contacts by name or number |
 | `wa contacts` | List all cached contacts |
@@ -169,6 +169,7 @@ Everything works out of the box. These environment variables are available if yo
 | `WA_LOG_LEVEL` | `silent` | Log verbosity (`debug`, `info`, `warn`, `error`) |
 | `WA_MAX_MSGS` | `2000` | Messages kept per chat |
 | `WA_CLIENT_NAME` | `wa-cli` | Device name shown in Linked Devices |
+| `WA_TUI_POLL` | `2000` | `wa tui` refresh interval, ms |
 
 ## Architecture
 
