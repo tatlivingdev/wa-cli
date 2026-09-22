@@ -141,9 +141,11 @@ _api_get() {
 }
 
 _api_post() {
-  curl -sf -X POST "${WA_URL}$1" \
+  # Payload goes via stdin: large bodies (send-file base64) exceed the exec
+  # arg-length limit when passed with -d, and curl then dies with exit 126.
+  printf '%s' "$2" | curl -sf -X POST "${WA_URL}$1" \
     -H 'Content-Type: application/json' \
-    -d "$2" 2>/dev/null
+    --data-binary @- 2>/dev/null
 }
 
 # Safely extract a JSON field using node (no python dependency)
@@ -156,6 +158,61 @@ _json_field() {
       catch{process.exit(1)}
     });
   "
+}
+
+# Resolve a target that can be a phone number, a JID (@s.whatsapp.net / @g.us),
+# or a name / partial name.  Echoes the JID to stdout; exits 1 on failure.
+# This lets `wa send` and `wa send-stdin` accept the same flexible targets
+# that `wa read` and `wa media` already do.
+_resolve_target() {
+  local target="$1"
+
+  # Already a JID — use as-is
+  if [[ "$target" == *"@"* ]]; then
+    echo "$target"
+    return 0
+  fi
+
+  # Pure digits (with optional leading +, spaces, dashes) — phone number
+  if [[ "$target" =~ ^[0-9+][0-9\ -]*$ ]]; then
+    echo "$target"
+    return 0
+  fi
+
+  # Otherwise it's a name — resolve via /messages?q= (same as cmd_read)
+  local encoded resp jid name
+  encoded=$(node -e "process.stdout.write(encodeURIComponent(process.argv[1]))" "$target")
+  resp=$(_api_get "/messages?q=${encoded}&limit=1")
+
+  if [[ -z "$resp" ]]; then
+    echo "❌ No chat found for: $target  (try: wa chats)" >&2
+    return 1
+  fi
+
+  jid=$(echo "$resp" | node -e "
+    let d='';
+    process.stdin.on('data',c=>d+=c);
+    process.stdin.on('end',()=>{
+      try{const o=JSON.parse(d);process.stdout.write(o.jid||'')}
+      catch{process.exit(1)}
+    });
+  ")
+  name=$(echo "$resp" | node -e "
+    let d='';
+    process.stdin.on('data',c=>d+=c);
+    process.stdin.on('end',()=>{
+      try{const o=JSON.parse(d);process.stdout.write(o.name||'')}
+      catch{process.exit(1)}
+    });
+  ")
+
+  if [[ -z "$jid" ]]; then
+    echo "❌ No chat found for: $target  (try: wa chats)" >&2
+    return 1
+  fi
+
+  echo "↪ resolved \"${target}\" → ${name} (${jid})" >&2
+  echo "$jid"
 }
 
 # ── Commands ─────────────────────────────────────────────
@@ -200,27 +257,40 @@ _route_send() {
 }
 
 cmd_send() {
-  local phone="${1:-}"
+  local target="${1:-}"
   shift || true
   local message="${*:-}"
 
-  if [[ -z "$phone" || -z "$message" ]]; then
-    echo "Usage: wa send <phone> \"<message>\"" >&2
-    echo "       echo \"msg\" | wa send-stdin <phone>" >&2
+  if [[ -z "$target" || -z "$message" ]]; then
+    echo "Usage: wa send <name|phone|jid> \"<message>\"" >&2
+    echo "       echo \"msg\" | wa send-stdin <name|phone|jid>" >&2
     exit 1
   fi
 
   _route_send
   _ensure_running
 
-  # Build JSON payload safely via node (handles all special chars)
+  # Resolve name → JID if needed (phone numbers and JIDs pass through)
+  local resolved
+  resolved=$(_resolve_target "$target") || exit 1
+
+  # Build JSON payload — use 'jid' when we have a JID, 'phone' otherwise
   local payload
-  payload=$(node -e "
-    process.stdout.write(JSON.stringify({
-      phone: process.argv[1],
-      message: process.argv.slice(2).join(' ')
-    }));
-  " "$phone" "$message")
+  if [[ "$resolved" == *"@"* ]]; then
+    payload=$(node -e "
+      process.stdout.write(JSON.stringify({
+        jid: process.argv[1],
+        message: process.argv.slice(2).join(' ')
+      }));
+    " "$resolved" "$message")
+  else
+    payload=$(node -e "
+      process.stdout.write(JSON.stringify({
+        phone: process.argv[1],
+        message: process.argv.slice(2).join(' ')
+      }));
+    " "$resolved" "$message")
+  fi
 
   local resp
   resp=$(_api_post /send "$payload")
@@ -236,7 +306,7 @@ cmd_send() {
   if [[ "$JSON_MODE" == "1" ]]; then
     echo "$resp"
   elif [[ "$ok" == "true" ]]; then
-    echo "✅ Sent to +${phone}"
+    echo "✅ Sent to ${target}"
   else
     echo "❌ Send failed: $resp" >&2
     exit 1
@@ -244,25 +314,41 @@ cmd_send() {
 }
 
 cmd_send_stdin() {
-  local phone="${1:-}"
-  if [[ -z "$phone" ]]; then
-    echo "Usage: echo \"message\" | wa send-stdin <phone>" >&2
+  local target="${1:-}"
+  if [[ -z "$target" ]]; then
+    echo "Usage: echo \"message\" | wa send-stdin <name|phone|jid>" >&2
     exit 1
   fi
 
   local message
   message=$(cat)
 
+  _route_send
   _ensure_running
 
+  # Resolve name → JID if needed
+  local resolved
+  resolved=$(_resolve_target "$target") || exit 1
+
+  # Build payload — use 'jid' when we have a JID, 'phone' otherwise
   local payload
-  payload=$(node -e "
-    let d='';
-    process.stdin.on('data',c=>d+=c);
-    process.stdin.on('end',()=>{
-      process.stdout.write(JSON.stringify({phone:process.argv[1],message:d}));
-    });
-  " "$phone" <<< "$message")
+  if [[ "$resolved" == *"@"* ]]; then
+    payload=$(node -e "
+      let d='';
+      process.stdin.on('data',c=>d+=c);
+      process.stdin.on('end',()=>{
+        process.stdout.write(JSON.stringify({jid:process.argv[1],message:d}));
+      });
+    " "$resolved" <<< "$message")
+  else
+    payload=$(node -e "
+      let d='';
+      process.stdin.on('data',c=>d+=c);
+      process.stdin.on('end',()=>{
+        process.stdout.write(JSON.stringify({phone:process.argv[1],message:d}));
+      });
+    " "$resolved" <<< "$message")
+  fi
 
   local resp
   resp=$(_api_post /send "$payload")
@@ -278,7 +364,85 @@ cmd_send_stdin() {
   if [[ "$JSON_MODE" == "1" ]]; then
     echo "$resp"
   elif [[ "$ok" == "true" ]]; then
-    echo "✅ Sent to +${phone}"
+    echo "✅ Sent to ${target}"
+  else
+    echo "❌ Send failed: $resp" >&2
+    exit 1
+  fi
+}
+
+cmd_send_file() {
+  local target="${1:-}"
+  local file_path="${2:-}"
+  shift 2 || true
+  local caption="${*:-}"
+
+  if [[ -z "$target" || -z "$file_path" ]]; then
+    echo "Usage: wa send-file <name|phone|jid> <path> [caption]" >&2
+    exit 1
+  fi
+  if [[ ! -f "$file_path" ]]; then
+    echo "❌ File not found: $file_path" >&2
+    exit 1
+  fi
+
+  _route_send
+  _ensure_running
+
+  local resolved
+  resolved=$(_resolve_target "$target") || exit 1
+
+  local file_name mimetype
+  file_name=$(basename "$file_path")
+  case "${file_name##*.}" in
+    pdf) mimetype="application/pdf" ;;
+    png) mimetype="image/png" ;;
+    jpg|jpeg) mimetype="image/jpeg" ;;
+    *) mimetype="application/octet-stream" ;;
+  esac
+
+  local payload
+  if [[ "$resolved" == *"@"* ]]; then
+    payload=$(node -e "
+      const fs = require('fs');
+      const data = fs.readFileSync(process.argv[1]).toString('base64');
+      process.stdout.write(JSON.stringify({
+        jid: process.argv[2],
+        dataBase64: data,
+        fileName: process.argv[3],
+        mimetype: process.argv[4],
+        caption: process.argv[5] || undefined,
+      }));
+    " "$file_path" "$resolved" "$file_name" "$mimetype" "$caption")
+  else
+    payload=$(node -e "
+      const fs = require('fs');
+      const data = fs.readFileSync(process.argv[1]).toString('base64');
+      process.stdout.write(JSON.stringify({
+        phone: process.argv[2],
+        dataBase64: data,
+        fileName: process.argv[3],
+        mimetype: process.argv[4],
+        caption: process.argv[5] || undefined,
+      }));
+    " "$file_path" "$resolved" "$file_name" "$mimetype" "$caption")
+  fi
+
+  local resp
+  resp=$(_api_post /send-file "$payload")
+
+  if [[ -z "$resp" ]]; then
+    echo "❌ Failed to send. Is WhatsApp connected? Run: wa status" >&2
+    exit 1
+  fi
+
+  local ok
+  ok=$(echo "$resp" | _json_field "o.ok")
+
+  if [[ "$JSON_MODE" == "1" ]]; then
+    echo "$resp"
+  elif [[ "$ok" == "true" ]]; then
+    echo "✅ Sent ${file_name} to ${target}"
   else
     echo "❌ Send failed: $resp" >&2
     exit 1
@@ -433,6 +597,69 @@ cmd_read() {
       console.log('  [' + fmt(m.ts) + '] ' + who + ': ' + (m.text || '').replace(/\n/g, '\n' + ' '.repeat(6)));
     });
   " "$resp"
+}
+
+cmd_media() {
+  local target="${1:-}"
+  local count="${2:-10}"
+  local outdir="${3:-.}"
+  if [[ -z "$target" ]]; then
+    echo "Usage: wa media <name|phone> [count] [outdir]" >&2
+    exit 1
+  fi
+  _ensure_running
+
+  local encoded resp
+  encoded=$(node -e "process.stdout.write(encodeURIComponent(process.argv[1]))" "$target")
+  if [[ "$target" =~ ^[0-9+][0-9\ -]*$ ]]; then
+    resp=$(_api_get "/media/list?phone=${encoded}&limit=${count}")
+  else
+    resp=$(_api_get "/media/list?q=${encoded}&limit=${count}")
+  fi
+
+  if [[ -z "$resp" ]]; then
+    echo "❌ No chat found for: $target  (try: wa chats)" >&2
+    exit 1
+  fi
+  if [[ "$JSON_MODE" == "1" ]]; then echo "$resp"; return; fi
+
+  local jid chat
+  jid=$(node -e "const d=JSON.parse(process.argv[1]); if(d.error){console.error(d.error);process.exit(1)} process.stdout.write(d.jid||'')" "$resp")
+  chat=$(node -e "const d=JSON.parse(process.argv[1]); process.stdout.write(d.name||'')" "$resp")
+  [[ -z "$jid" ]] && exit 1
+
+  mkdir -p "$outdir"
+
+  # One line per file: id, then the name to save it under. The server decrypts
+  # on the first request, so this is also what populates its media cache.
+  local saved=0
+  while IFS=$'\t' read -r id fname; do
+    [[ -z "$id" ]] && continue
+    local dest="${outdir}/${fname}"
+    if curl -sf --get --data-urlencode "jid=${jid}" --data-urlencode "id=${id}" \
+         -o "$dest" "${WA_URL}/media"; then
+      echo "  ✅ $dest"
+      saved=$((saved + 1))
+    else
+      rm -f "$dest"
+      echo "  ⚠️  could not fetch $id (media may have expired)" >&2
+    fi
+  done < <(node -e "
+    const d = JSON.parse(process.argv[1]);
+    const ext = { image: 'jpg', video: 'mp4', audio: 'ogg', sticker: 'webp', document: 'bin' };
+    for (const m of d.media || []) {
+      const safe = (m.mediaName || '').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80);
+      const name = safe || (m.id.replace(/[^A-Za-z0-9._-]/g, '_') + '.' + (ext[m.type] || 'bin'));
+      process.stdout.write(m.id + '\t' + name + '\n');
+    }
+  " "$resp")
+
+  if [[ "$saved" == "0" ]]; then
+    echo "No media saved from $chat"
+  else
+    echo ""
+    echo "📎 Saved $saved file(s) from $chat into $outdir"
+  fi
 }
 
 cmd_recent() {
@@ -856,11 +1083,13 @@ USAGE
   wa [-a <account>] <command> [args]     -a runs a second WhatsApp number
 
 COMMANDS
-  wa send <phone> <message>     Send a WhatsApp message
-  wa send-stdin <phone>         Send message from stdin (multiline / special chars)
+  wa send <name|phone> <message>  Send a WhatsApp message (accepts name, phone, or JID)
+  wa send-stdin <name|phone>     Send message from stdin (multiline / special chars)
+  wa send-file <name|phone> <path> [caption]  Send a file (PDF/image/etc) as a document
   wa chats [count]              Recent conversations (newest first)
   wa read <name|phone> [count]  Read a conversation
   wa recent [count]             Latest messages across all chats
+  wa media <name|phone> [n] [dir]  Save the newest photos/videos/files from a chat
   wa grep <text> [count]        Search the text of every stored message
   wa history <name|phone> [n]   Pull older messages from WhatsApp
   wa tui                        Full-screen reader — chat list, then conversation
@@ -879,10 +1108,12 @@ COMMANDS
 
 EXAMPLES
   wa send 85298765432 "Hey, are you free tomorrow?"
-  echo "Line 1\nLine 2" | wa send-stdin 85298765432
+  wa send "TY UK" "See you tomorrow!"          # send by name
+  echo "Line 1\nLine 2" | wa send-stdin "TY UK"  # multiline by name
   wa chats
   wa read "TY UK" 30
   wa recent 15
+  wa media "TY UK" 5 ~/Desktop   # save the last 5 photos/files from that chat
   wa search "John"
   WA_JSON=1 wa contacts        # raw JSON output for scripts
   wa qr                        # live QR in the terminal, exits once linked
@@ -893,11 +1124,16 @@ EXAMPLES
 ENVIRONMENT VARIABLES
   WA_PORT    Server port (default: 8738)
   WA_JSON=1  Machine-readable JSON output
+  WA_MEDIA_DIR         Where downloaded media is cached (default: media/)
+  WA_MAX_MEDIA_BYTES   Refuse to fetch a file larger than this (default: 100MB)
 
 NOTES
+  - All send/read/media commands accept: phone number, chat name, or JID
   - Phone numbers use country code, no + prefix (e.g. 85298765432)
+  - Names are fuzzy-matched against cached contacts and group names
   - Server auto-starts on first command if not already running
   - Session persists in auth_info/ — scan QR once, stays logged in
+  - Photos and files are only downloaded when asked for, then cached on disk
   - Requires: Node.js >= 18, curl
 HELP
 }
@@ -910,9 +1146,11 @@ shift || true
 case "$cmd" in
   send)       cmd_send "$@" ;;
   send-stdin) cmd_send_stdin "${1:-}" ;;
+  send-file)  cmd_send_file "$@" ;;
   chats)      cmd_chats "${1:-}" ;;
   read)       cmd_read "${1:-}" "${2:-}" ;;
   recent)     cmd_recent "${1:-}" ;;
+  media)      cmd_media "${1:-}" "${2:-}" "${3:-}" ;;
   history)    cmd_history "${1:-}" "${2:-}" ;;
   tui|ui)     cmd_tui "$@" ;;
   import)     cmd_import "$@" ;;
