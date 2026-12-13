@@ -1,5 +1,8 @@
 node_modules/
 auth_info/
+auth_backup_*/
+auth_sessions_old*/
+media/
 qr-code.png
 contacts-cache.json
 server.log
@@ -9,7 +12,8 @@ server.log
 .auth_backup_*/
 messages-cache.json
 
-wa.db
-wa.db-shm
-wa.db-wal
+wa.db*
+*.sqlite*
+*.bak*
+server.log*
 *.migrated

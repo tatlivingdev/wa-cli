@@ -204,7 +204,7 @@ function oldestOverall() {
 const oldestAfter = oldestOverall();
 
 const fmt = (t) => Number.isFinite(t)
-  ? new Date(t * 1000).toLocaleString('en-GB', { timeZone: 'Asia/Hong_Kong' })
+  ? new Date(t * 1000).toLocaleString('en-GB', { timeZone: process.env.WA_TZ || undefined })
   : '—';
 console.log(`   +${added} new, ${dupes} already present, ` +
   `${store.chatCount() - chatsBefore} new chats`);

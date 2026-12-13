@@ -21,7 +21,9 @@ AI coding agents like [Claude Code](https://claude.ai/claude-code) and [Codex](h
 - **Auto-start** — the background server spins up on first use
 - **AI-friendly** — `WA_JSON=1` outputs machine-readable JSON for programmatic use
 - **Zero config** — install, scan, send. Nothing to configure
-- **Localhost only** — server binds to `127.0.0.1`, never exposed to the network
+- **Files and media** — send photos, video, audio, PDF and Office files; save what others sent you
+- **Searchable history** — messages are kept in a local SQLite database
+- **Localhost only** — server binds to `127.0.0.1` and refuses requests coming from web pages
 - **Works everywhere** — macOS and Linux, anywhere Node.js runs
 
 ## Quick Start
@@ -35,14 +37,14 @@ wa qr               # QR code right in your terminal — scan it with your phone
 wa send 14155551234 "Hello from the terminal!"
 ```
 
-**Requirements:** Node.js >= 18, curl (pre-installed on macOS/Linux), a phone with WhatsApp.
+**Requirements:** Node.js >= 22.13, curl (pre-installed on macOS/Linux), a phone with WhatsApp.
 
 ## Usage
 
 ### Sending messages
 
 ```bash
-wa send <phone> <message>
+wa send <name|phone|jid> <message>
 ```
 
 Phone numbers use the full country code, no `+` prefix:
@@ -70,6 +72,27 @@ Let me know if you have questions.
 EOF
 ```
 
+### Sending files
+
+```bash
+wa send-file 14155551234 ./report.pdf "Weekly report"
+wa send-file "Alice" ./clip.mp4
+```
+
+Photos and videos show inline in the chat; everything else arrives as a
+document. Types WhatsApp delivers as an unopenable `.bin` (txt, csv, html, zip…)
+are refused — convert to PDF, or set `WA_ANY_FILE=1` to send them anyway.
+
+### Saving media
+
+```bash
+wa media "Alice" 5 ~/Desktop     # the last 5 photos/videos/files in that chat
+```
+
+Files are downloaded only when asked for, then cached. WhatsApp deletes media
+from its servers after a couple of weeks, so older files need the phone online
+to re-upload them.
+
 ### Searching contacts
 
 ```bash
@@ -82,8 +105,10 @@ wa search "Alice"
 
 | Command | Description |
 |---|---|
-| `wa send <phone> <msg>` | Send a text message |
-| `wa send-stdin <phone>` | Send a message from stdin |
+| `wa send <name\|phone> <msg>` | Send a text message |
+| `wa send-stdin <name\|phone>` | Send a message from stdin |
+| `wa send-file <name\|phone> <path> [caption]` | Send a photo, video, audio, PDF or Office file |
+| `wa media <name\|phone> [n] [dir]` | Save the newest media from a chat |
 | `wa chats [count]` | Recent conversations, newest first |
 | `wa read <name\|phone> [n]` | Read one conversation |
 | `wa recent [count]` | Latest messages across every chat |
@@ -181,11 +206,18 @@ curl http://127.0.0.1:8738/status
 |---|---|---|
 | `/status` | GET | Connection status |
 | `/qr` | GET | QR code as PNG — `?format=text` for a terminal QR, `?format=raw` for the payload |
-| `/send` | POST | Send a message — body: `{ phone, message }` |
+| `/send` | POST | Send a message — body: `{ phone\|jid\|q, message }` |
+| `/send-file` | POST | Send a file — body: `{ phone\|jid\|q, dataBase64, fileName, mimetype, caption }`; `ptt: true` for a voice note (ogg/opus), `asDocument: true` to skip inline display |
+| `/delete` | POST | Delete your own message for everyone — body: `{ jid, id }` |
+| `/receipt?id=` | GET | Delivery state of a message sent since the server started |
+| `/lookup?phone=` | GET | Whether a number is on WhatsApp, plus about, avatar, business profile |
+| `/group?jid=` | GET | Group subject and participants |
+| `/media/list` | GET | Media in a chat — `?jid=`\|`?phone=`\|`?q=` `&limit=` |
+| `/media` | GET | The file behind a message — `?jid=&id=`, `&thumb=1` for the preview |
 | `/contacts/search?q=` | GET | Search contacts by name |
 | `/contacts` | GET | List all cached contacts |
 | `/chats` | GET | Recent conversations — `?limit=` `?q=` |
-| `/messages` | GET | Messages — `?jid=`\|`?phone=`\|`?q=` `&limit=` |
+| `/messages` | GET | Messages — `?jid=`\|`?phone=`\|`?q=` `&limit=` `&before=` |
 | `/history` | POST | Pull older messages — body: `{ jid\|phone\|q, count }` |
 | `/search` | GET | Search every message — `?q=` `&limit=` `&jid=` |
 | `/version` | GET | Cheap change counter for polling clients |
@@ -204,6 +236,11 @@ Everything works out of the box. These environment variables are available if yo
 | `WA_LOG_LEVEL` | `silent` | Log verbosity (`debug`, `info`, `warn`, `error`) |
 | `WA_CLIENT_NAME` | `wa-cli` | Device name shown in Linked Devices |
 | `WA_TUI_POLL` | `2000` | `wa tui` refresh interval, ms |
+| `WA_MEDIA_DIR` | `media/` | Where downloaded media is cached |
+| `WA_MAX_MEDIA_BYTES` | `104857600` | Refuse to download a file larger than this |
+| `WA_TZ` | system | Time zone for displayed times, e.g. `Asia/Hong_Kong` |
+| `WA_ANY_FILE` | `0` | `1` lets `send-file` send types WhatsApp delivers as `.bin` |
+| `WA_ALLOW_REMOTE` | `0` | `1` accepts requests from browsers and other hosts — there is no authentication, so put your own in front |
 
 ## Architecture
 
@@ -258,15 +295,25 @@ launchctl load ~/Library/LaunchAgents/com.wa-cli.plist
 |---|---|
 | QR code expired | Run `wa qr` — a new code is generated automatically |
 | "WhatsApp not connected" | Run `wa stop && wa start`, then `wa qr` if needed |
-| Logged out on phone | Delete `auth_info/` directory, then `wa qr` to re-scan |
+| Logged out on phone | `wa logout`, then `wa qr` to re-scan |
+| Recipient sees "Waiting for this message" | Update to 1.1 or later, which sends to `@lid` addresses |
+| Connection drops with error 405 | `wa stop && wa start` — the WhatsApp Web version is refreshed on start |
 | Port already in use | Use a different port: `WA_PORT=9999 wa start` |
 
 ## Security
 
-- Server binds to **localhost only** — never exposed to the network
-- Credentials are stored locally in `auth_info/` (git-ignored by default)
+- Server binds to **localhost only**, and rejects requests from web pages (Origin / Host check)
+- There is no password: any program running on your computer can use the API
+- Credentials (`auth_info/`), messages (`wa.db`) and `media/` are stored locally, unencrypted, and git-ignored
 - No data is sent to any third-party server — it's a direct connection to WhatsApp
 - Never commit `auth_info/` to version control
+
+## Disclaimer
+
+This is an unofficial project, not affiliated with or endorsed by WhatsApp or
+Meta. It uses the WhatsApp Web protocol through Baileys, which WhatsApp's terms
+may not permit; bulk or unsolicited messaging can get a number banned. Use it at
+your own risk.
 
 ## License
 

@@ -140,6 +140,15 @@ _api_get() {
   curl -sf "${WA_URL}$1" 2>/dev/null
 }
 
+# WhatsApp now routes chats by @lid; a send that fell back to the phone-number id may never arrive.
+_warn_pn() {
+  local sent_to
+  sent_to=$(echo "$1" | _json_field "o.sentTo")
+  if [[ "$sent_to" == *@s.whatsapp.net ]]; then
+    echo "⚠️  No @lid known for this contact; sent to the phone-number id (${sent_to}), which may not arrive. Once they reply, later sends switch to @lid automatically." >&2
+  fi
+}
+
 _api_post() {
   # Payload goes via stdin: large bodies (send-file base64) exceed the exec
   # arg-length limit when passed with -d, and curl then dies with exit 126.
@@ -307,6 +316,7 @@ cmd_send() {
     echo "$resp"
   elif [[ "$ok" == "true" ]]; then
     echo "✅ Sent to ${target}"
+    _warn_pn "$resp"
   else
     echo "❌ Send failed: $resp" >&2
     exit 1
@@ -365,6 +375,7 @@ cmd_send_stdin() {
     echo "$resp"
   elif [[ "$ok" == "true" ]]; then
     echo "✅ Sent to ${target}"
+    _warn_pn "$resp"
   else
     echo "❌ Send failed: $resp" >&2
     exit 1
@@ -394,11 +405,33 @@ cmd_send_file() {
 
   local file_name mimetype
   file_name=$(basename "$file_path")
-  case "${file_name##*.}" in
+  # Only formats a phone can open. Anything else (html/txt/md/csv/zip…) reaches the
+  # recipient as an unopenable .bin, so it takes WA_ANY_FILE=1 to send it.
+  case "$(printf '%s' "${file_name##*.}" | tr 'A-Z' 'a-z')" in
     pdf) mimetype="application/pdf" ;;
     png) mimetype="image/png" ;;
     jpg|jpeg) mimetype="image/jpeg" ;;
-    *) mimetype="application/octet-stream" ;;
+    webp) mimetype="image/webp" ;;
+    gif) mimetype="image/gif" ;;
+    mp4|m4v) mimetype="video/mp4" ;;
+    mov) mimetype="video/quicktime" ;;
+    m4a|aac) mimetype="audio/mp4" ;;
+    mp3) mimetype="audio/mpeg" ;;
+    wav) mimetype="audio/wav" ;;
+    ogg|opus) mimetype="audio/ogg" ;;
+    doc) mimetype="application/msword" ;;
+    docx) mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document" ;;
+    xls) mimetype="application/vnd.ms-excel" ;;
+    xlsx) mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" ;;
+    ppt) mimetype="application/vnd.ms-powerpoint" ;;
+    pptx) mimetype="application/vnd.openxmlformats-officedocument.presentationml.presentation" ;;
+    *)
+      if [[ "${WA_ANY_FILE:-0}" != "1" ]]; then
+        echo "❌ Not sending ${file_name}: WhatsApp delivers this type as a .bin most phones cannot open." >&2
+        echo "   Convert it to PDF, paste the text with 'wa send', or share a link. To send anyway: WA_ANY_FILE=1 wa send-file …" >&2
+        exit 1
+      fi
+      mimetype="application/octet-stream" ;;
   esac
 
   local payload
@@ -412,6 +445,7 @@ cmd_send_file() {
         fileName: process.argv[3],
         mimetype: process.argv[4],
         caption: process.argv[5] || undefined,
+        allowAnyType: process.env.WA_ANY_FILE === '1' || undefined,
       }));
     " "$file_path" "$resolved" "$file_name" "$mimetype" "$caption")
   else
@@ -424,6 +458,7 @@ cmd_send_file() {
         fileName: process.argv[3],
         mimetype: process.argv[4],
         caption: process.argv[5] || undefined,
+        allowAnyType: process.env.WA_ANY_FILE === '1' || undefined,
       }));
     " "$file_path" "$resolved" "$file_name" "$mimetype" "$caption")
   fi
@@ -443,6 +478,7 @@ cmd_send_file() {
     echo "$resp"
   elif [[ "$ok" == "true" ]]; then
     echo "✅ Sent ${file_name} to ${target}"
+    _warn_pn "$resp"
   else
     echo "❌ Send failed: $resp" >&2
     exit 1
@@ -528,11 +564,11 @@ cmd_chats() {
       if (!ts) return '';
       const dt = new Date(ts * 1000);
       const now = new Date();
-      const opts = { timeZone: 'Asia/Hong_Kong', hour: '2-digit', minute: '2-digit', hour12: false };
+      const opts = { timeZone: process.env.WA_TZ || undefined, hour: '2-digit', minute: '2-digit', hour12: false };
       const time = dt.toLocaleTimeString('en-GB', opts);
       const sameDay = dt.toDateString() === now.toDateString();
       if (sameDay) return time;
-      return dt.toLocaleDateString('en-CA', { timeZone: 'Asia/Hong_Kong', month: '2-digit', day: '2-digit' }) + ' ' + time;
+      return dt.toLocaleDateString('en-CA', { timeZone: process.env.WA_TZ || undefined, month: '2-digit', day: '2-digit' }) + ' ' + time;
     };
     const pad = (s, n) => {
       // width-aware padding: CJK chars take two columns
@@ -587,7 +623,7 @@ cmd_read() {
     const msgs = d.messages || [];
     if (!msgs.length) { console.log('No messages cached for ' + (d.name || '')); process.exit(0); }
     const fmt = ts => new Date(ts * 1000).toLocaleString('en-GB', {
-      timeZone: 'Asia/Hong_Kong', month: '2-digit', day: '2-digit',
+      timeZone: process.env.WA_TZ || undefined, month: '2-digit', day: '2-digit',
       hour: '2-digit', minute: '2-digit', hour12: false,
     });
     console.log('💬 ' + d.name + '  (' + d.count + ' cached, showing last ' + msgs.length + ')');
@@ -633,10 +669,10 @@ cmd_media() {
   # One line per file: id, then the name to save it under. The server decrypts
   # on the first request, so this is also what populates its media cache.
   local saved=0
-  while IFS=$'\t' read -r id fname; do
+  while IFS=$'\t' read -r id mjid fname; do
     [[ -z "$id" ]] && continue
     local dest="${outdir}/${fname}"
-    if curl -sf --get --data-urlencode "jid=${jid}" --data-urlencode "id=${id}" \
+    if curl -sf --get --data-urlencode "jid=${mjid}" --data-urlencode "id=${id}" \
          -o "$dest" "${WA_URL}/media"; then
       echo "  ✅ $dest"
       saved=$((saved + 1))
@@ -650,7 +686,7 @@ cmd_media() {
     for (const m of d.media || []) {
       const safe = (m.mediaName || '').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80);
       const name = safe || (m.id.replace(/[^A-Za-z0-9._-]/g, '_') + '.' + (ext[m.type] || 'bin'));
-      process.stdout.write(m.id + '\t' + name + '\n');
+      process.stdout.write(m.id + '\t' + (m.jid || d.jid) + '\t' + name + '\n');
     }
   " "$resp")
 
@@ -675,7 +711,7 @@ cmd_recent() {
     const msgs = d.messages || [];
     if (!msgs.length) { console.log('No messages cached yet.'); process.exit(0); }
     const fmt = ts => new Date(ts * 1000).toLocaleString('en-GB', {
-      timeZone: 'Asia/Hong_Kong', month: '2-digit', day: '2-digit',
+      timeZone: process.env.WA_TZ || undefined, month: '2-digit', day: '2-digit',
       hour: '2-digit', minute: '2-digit', hour12: false,
     });
     console.log('Latest ' + msgs.length + ' messages (of ' + d.count + ' cached):');
@@ -709,7 +745,7 @@ cmd_grep() {
     if (d.error) { console.error(d.error); process.exit(1); }
     if (!d.count) { console.log('No messages containing: ' + term); process.exit(0); }
     const fmt = ts => new Date(ts * 1000).toLocaleString('en-GB', {
-      timeZone: 'Asia/Hong_Kong', year: '2-digit', month: '2-digit', day: '2-digit',
+      timeZone: process.env.WA_TZ || undefined, year: '2-digit', month: '2-digit', day: '2-digit',
       hour: '2-digit', minute: '2-digit', hour12: false,
     });
     console.log('🔎 ' + d.count + ' message(s) containing \"' + term + '\"');
@@ -855,7 +891,7 @@ cmd_history() {
   node -e "
     const d = JSON.parse(process.argv[1]);
     if (d.error) { console.error('❌ ' + d.error); process.exit(1); }
-    const fmt = ts => new Date(ts * 1000).toLocaleString('en-GB', { timeZone: 'Asia/Hong_Kong' });
+    const fmt = ts => new Date(ts * 1000).toLocaleString('en-GB', { timeZone: process.env.WA_TZ || undefined });
     console.log('');
     console.log('💬 ' + d.name);
     console.log('   messages: ' + d.before + ' → ' + d.after + '  (+' + d.added + ')');
@@ -1006,7 +1042,7 @@ cmd_logout() {
   local force=0
   [[ "${1:-}" == "--force" || "${1:-}" == "-f" ]] && force=1
 
-  local auth_dir="${WA_DIR}/auth_info"
+  local auth_dir="${WA_DATA_DIR}/auth_info"
   if [[ ! -d "$auth_dir" ]]; then
     echo "No session to clear (already logged out)."
     return 0
@@ -1024,13 +1060,13 @@ cmd_logout() {
   local was_running=0
   if _is_running; then was_running=1; cmd_stop >/dev/null 2>&1 || true; fi
 
-  local backup="${WA_DIR}/.auth_backup_$(date +%Y%m%d-%H%M%S)"
+  local backup="${WA_DATA_DIR}/.auth_backup_$(date +%Y%m%d-%H%M%S)"
   mkdir -p "$backup"
   mv "$auth_dir" "${backup}/auth_info"
   # Keep the caches — a re-link does not always hand back the contact names we
   # already learned, and deleting them throws that away for good.
   for f in contacts-cache.json messages-cache.json; do
-    [[ -f "${WA_DIR}/$f" ]] && mv "${WA_DIR}/$f" "${backup}/$f"
+    [[ -f "${WA_DATA_DIR}/$f" ]] && mv "${WA_DATA_DIR}/$f" "${backup}/$f"
   done
   echo "🔒 Session cleared (backup: ${backup##*/})"
 
@@ -1085,7 +1121,7 @@ USAGE
 COMMANDS
   wa send <name|phone> <message>  Send a WhatsApp message (accepts name, phone, or JID)
   wa send-stdin <name|phone>     Send message from stdin (multiline / special chars)
-  wa send-file <name|phone> <path> [caption]  Send a file (PDF/image/etc) as a document
+  wa send-file <name|phone> <path> [caption]  Send a photo, video, audio, PDF or Office file
   wa chats [count]              Recent conversations (newest first)
   wa read <name|phone> [count]  Read a conversation
   wa recent [count]             Latest messages across all chats
@@ -1108,12 +1144,12 @@ COMMANDS
 
 EXAMPLES
   wa send 85298765432 "Hey, are you free tomorrow?"
-  wa send "TY UK" "See you tomorrow!"          # send by name
-  echo "Line 1\nLine 2" | wa send-stdin "TY UK"  # multiline by name
+  wa send "Alice" "See you tomorrow!"          # send by name
+  echo "Line 1\nLine 2" | wa send-stdin "Alice"  # multiline by name
   wa chats
-  wa read "TY UK" 30
+  wa read "Alice" 30
   wa recent 15
-  wa media "TY UK" 5 ~/Desktop   # save the last 5 photos/files from that chat
+  wa media "Alice" 5 ~/Desktop   # save the last 5 photos/files from that chat
   wa search "John"
   WA_JSON=1 wa contacts        # raw JSON output for scripts
   wa qr                        # live QR in the terminal, exits once linked
@@ -1126,6 +1162,9 @@ ENVIRONMENT VARIABLES
   WA_JSON=1  Machine-readable JSON output
   WA_MEDIA_DIR         Where downloaded media is cached (default: media/)
   WA_MAX_MEDIA_BYTES   Refuse to fetch a file larger than this (default: 100MB)
+  WA_TZ                Time zone for displayed times (default: system)
+  WA_ANY_FILE=1        Let send-file send types WhatsApp delivers as .bin
+  WA_ALLOW_REMOTE=1    Accept browser / non-local HTTP requests (off by default)
 
 NOTES
   - All send/read/media commands accept: phone number, chat name, or JID
@@ -1134,7 +1173,7 @@ NOTES
   - Server auto-starts on first command if not already running
   - Session persists in auth_info/ — scan QR once, stays logged in
   - Photos and files are only downloaded when asked for, then cached on disk
-  - Requires: Node.js >= 18, curl
+  - Requires: Node.js >= 22.13, curl
 HELP
 }
 

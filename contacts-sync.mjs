@@ -97,12 +97,42 @@ store.open(DIR);
 let named = 0, same = 0, miss = 0;
 const samples = [];
 const updates = [];
-for (const c of store.allContacts()) {
-  if (c.isGroup || !c.id.endsWith('@s.whatsapp.net')) continue;
-  const name = book.get(c.phone);
+
+// Build a phone→name lookup from the address book, then match against
+// both @s.whatsapp.net contacts AND @lid contacts (via their linked JID).
+const allContacts = store.allContacts();
+const phoneJidByLid = new Map();
+for (const c of allContacts) {
+  // If a @s.whatsapp.net contact has a linked @lid, record the mapping
+  if (c.id.endsWith('@s.whatsapp.net') && c.lid) {
+    phoneJidByLid.set(c.lid, c);
+  }
+}
+
+for (const c of allContacts) {
+  if (c.isGroup) continue;
+
+  let phone = c.phone;
+  // For @lid contacts, try to find the phone number via linked @s.whatsapp.net
+  if (c.id.endsWith('@lid')) {
+    const linked = phoneJidByLid.get(c.id);
+    if (linked) {
+      phone = linked.phone;
+    } else if (c.lid && c.lid.endsWith('@s.whatsapp.net')) {
+      // lid field on @lid points to @s.whatsapp.net
+      phone = c.lid.replace('@s.whatsapp.net', '');
+    } else {
+      miss++;
+      continue;
+    }
+  } else if (!c.id.endsWith('@s.whatsapp.net')) {
+    continue;
+  }
+
+  const name = book.get(phone);
   if (!name) { miss++; continue; }
   if (c.name === name) { same++; continue; }
-  if (samples.length < 8) samples.push(`  ${c.phone} → ${name}`);
+  if (samples.length < 8) samples.push(`  ${phone} → ${name}${c.id.endsWith('@lid') ? ' (@lid)' : ''}`);
   updates.push([c.id, name]);
   named++;
 }

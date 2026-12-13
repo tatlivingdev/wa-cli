@@ -1,6 +1,6 @@
 {
   "name": "wa-cli",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "WhatsApp CLI for humans and AI agents. Send messages, search contacts, and manage WhatsApp from the command line.",
   "type": "module",
   "scripts": {
@@ -25,5 +25,8 @@
     "@whiskeysockets/baileys": "^6.7.16",
     "qrcode": "^1.5.4",
     "pino": "^9.6.0"
+  },
+  "engines": {
+    "node": ">=22.13"
   }
 }

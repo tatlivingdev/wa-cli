@@ -35,7 +35,7 @@ wa qr               # 直接喺 terminal 顯示 QR code，用手機 WhatsApp 掃
 wa send 85298765432 "來自終端的問候！"
 ```
 
-**環境需求：** Node.js >= 18、curl（macOS/Linux 內建）、一台裝了 WhatsApp 的手機。
+**環境需求：** Node.js >= 22.13、curl（macOS/Linux 內建）、一台裝了 WhatsApp 的手機。
 
 ## 使用方法
 
@@ -70,6 +70,16 @@ wa send-stdin 85298765432 <<'EOF'
 EOF
 ```
 
+### 發送檔案
+
+```bash
+wa send-file 85298765432 ./report.pdf "每週報告"
+wa media "陳大文" 5 ~/Desktop     # 儲存該對話最新 5 個相片／影片／檔案
+```
+
+相片和影片會直接在對話中顯示，其他以文件形式送出。WhatsApp 會把 txt、csv、html、zip 等
+變成對方打不開的 `.bin`，因此預設拒絕發送；請轉成 PDF，或設 `WA_ANY_FILE=1` 強制發送。
+
 ### 搜尋聯絡人
 
 ```bash
@@ -84,6 +94,8 @@ wa search "陳大文"
 |---|---|
 | `wa send <電話> <訊息>` | 發送文字訊息 |
 | `wa send-stdin <電話>` | 從 stdin 讀取訊息發送（支援多行） |
+| `wa send-file <姓名\|電話> <檔案> [說明]` | 發送相片、影片、音訊、PDF 或 Office 檔案 |
+| `wa media <姓名\|電話> [數量] [目錄]` | 儲存對話中最新的媒體檔案 |
 | `wa chats [數量]` | 最近的對話列表（最新排前）|
 | `wa read <姓名\|電話> [數量]` | 讀取單一對話 |
 | `wa recent [數量]` | 所有對話中最新的訊息 |
@@ -155,6 +167,17 @@ curl http://127.0.0.1:8738/status
 | `/send` | POST | 發送訊息 — body: `{ phone, message }` |
 | `/contacts/search?q=` | GET | 搜尋聯絡人 |
 | `/contacts` | GET | 列出所有聯絡人 |
+| `/chats` | GET | 最近對話 — `?limit=` `?q=` |
+| `/messages` | GET | 讀取訊息 — `?jid=`\|`?phone=`\|`?q=` `&limit=` `&before=` |
+| `/search` | GET | 搜尋所有訊息 — `?q=` |
+| `/history` | POST | 索取更舊的訊息 — body: `{ jid\|phone\|q, count }` |
+| `/send-file` | POST | 發送檔案 — body: `{ phone\|jid\|q, dataBase64, fileName, mimetype, caption }`；`ptt: true` 為語音訊息 |
+| `/delete` | POST | 為所有人刪除自己的訊息 — body: `{ jid, id }` |
+| `/receipt?id=` | GET | 已發送訊息的送達狀態 |
+| `/lookup?phone=` | GET | 查詢號碼是否有 WhatsApp |
+| `/group?jid=` | GET | 群組名稱及成員 |
+| `/media/list` | GET | 對話中的媒體列表 |
+| `/media` | GET | 下載訊息的媒體檔案 — `?jid=&id=`，`&thumb=1` 只取預覽圖 |
 
 ## 設定項
 
@@ -168,6 +191,11 @@ curl http://127.0.0.1:8738/status
 | `WA_DATA_DIR` | 安裝目錄 | 認證資訊和快取的儲存位置 |
 | `WA_LOG_LEVEL` | `silent` | 日誌等級（`debug`、`info`、`warn`、`error`） |
 | `WA_CLIENT_NAME` | `wa-cli` | 已連結裝置中顯示的名稱 |
+| `WA_MEDIA_DIR` | `media/` | 下載媒體的快取目錄 |
+| `WA_MAX_MEDIA_BYTES` | `104857600` | 超過此大小的檔案不下載 |
+| `WA_TZ` | system | 顯示時間用的時區，例如 `Asia/Hong_Kong` |
+| `WA_ANY_FILE` | `0` | 設 `1` 允許發送會變成 `.bin` 的檔案類型 |
+| `WA_ALLOW_REMOTE` | `0` | 設 `1` 接受瀏覽器及其他主機的請求（API 沒有認證，請自行加上保護） |
 
 ## 運作原理
 
@@ -222,7 +250,7 @@ launchctl load ~/Library/LaunchAgents/com.wa-cli.plist
 |---|---|
 | QR code 過期了 | 執行 `wa qr`，會自動產生新的 |
 | 提示 "WhatsApp not connected" | 執行 `wa stop && wa start`，需要的話再 `wa qr` |
-| 手機上登出了 | 刪除 `auth_info/` 目錄，再執行 `wa qr` 重新掃碼 |
+| 手機上登出了 | 執行 `wa logout`，再執行 `wa qr` 重新掃碼 |
 | 連接埠被佔用 | 換一個：`WA_PORT=9999 wa start` |
 
 ## 安全說明
@@ -231,6 +259,10 @@ launchctl load ~/Library/LaunchAgents/com.wa-cli.plist
 - 登入憑證存在本機 `auth_info/` 目錄（已在 `.gitignore` 中）
 - 不向任何第三方伺服器傳送資料——直連 WhatsApp
 - 永遠不要把 `auth_info/` 提交到版本控制
+
+## 免責聲明
+
+本專案為非官方工具，與 WhatsApp 或 Meta 無關。它透過 Baileys 使用 WhatsApp Web 協定，可能不符合 WhatsApp 的服務條款；大量或未經同意的訊息可能令號碼被封。風險自負。
 
 ## 開源授權
 

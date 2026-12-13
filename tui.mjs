@@ -15,7 +15,7 @@ const ACCOUNTS = (() => {
 let BASE = process.env.WA_URL || `http://127.0.0.1:${process.env.WA_PORT || 8738}`;
 let ACCOUNT = ACCOUNTS.find((a) => a.name === (process.env.WA_ACCOUNT || 'default'))
   || ACCOUNTS[0] || { name: 'default', agent: false };
-const TZ = 'Asia/Hong_Kong';
+const TZ = process.env.WA_TZ || undefined;
 const POLL_MS = Number(process.env.WA_TUI_POLL || 2000);
 
 const out = process.stdout;
